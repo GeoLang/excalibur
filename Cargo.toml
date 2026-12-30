@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = ["crates/excalibur", "crates/excalibur-cli", "crates/excalibur-wasm"]
+
+[workspace.package]
+version = "0.1.5"
+edition = "2024"
+license = "AGPL-3.0-only AND Apache-2.0 AND BSD-2-Clause AND BSD-3-Clause"
+authors = ["Abdullah Alam <alam@bentopdf.com>"]
+repository = "https://github.com/GeoLang/excalibur"
+rust-version = "1.89"
+keywords = ["jpeg2000", "htj2k", "j2k", "jp2", "codec"]
+categories = ["multimedia::images", "multimedia::encoding", "compression"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_qualifications = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

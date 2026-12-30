@@ -1,0 +1,115 @@
+name: ci
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-26.04-arm, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - name: OpenJPEG for fixtures and cross-checks
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq && sudo apt-get install -y -qq libopenjp2-tools; else brew install openjpeg; fi
+          scripts/make-fixtures.sh
+      - name: Official JPEG 2000 conformance files
+        shell: bash
+        run: scripts/fetch-conformance.sh
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p excalibur --features gpu --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test --workspace --release -- --include-ignored
+
+  wasm:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install --no-self-update
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo clippy -p excalibur-wasm --target wasm32-unknown-unknown -- -D warnings
+      # The build with threads needs a nightly toolchain, to rebuild the standard library for
+      # shared memory; this is one it is known to build with.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-14
+          targets: wasm32-unknown-unknown
+          components: rust-src
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - run: scripts/build-wasm.sh
+        env:
+          EXCALIBUR_NIGHTLY: nightly-2026-11-14
+      - name: The package decodes the same in a browser with and without threads
+        run: node scripts/test-wasm-threads.mjs
+
+  deps:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans advisories sources
+
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [parse, decode, render, api, io, roundtrip]
+    runs-on: ubuntu-26.04
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      SECONDS_PER_TARGET: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # What earlier runs found stays, so each run starts where the last one stopped.
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-${{ matrix.target }}-
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libopenjp2-tools
+          scripts/make-fixtures.sh
+          scripts/fetch-conformance.sh
+          fuzz/seed.sh
+      - run: cargo fuzz run -O --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=$SECONDS_PER_TARGET -rss_limit_mb=2048 -timeout=10
+        working-directory: fuzz
+      - if: github.ref == 'refs/heads/master'
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts
+
+  msrv:
+    runs-on: ubuntu-26.04
+    env:
+      RUSTUP_TOOLCHAIN: "1.89"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.89
+      - run: cargo build --workspace --all-targets

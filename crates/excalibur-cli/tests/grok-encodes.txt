@@ -1,0 +1,174 @@
+43.0|nonregression/Bretagne1.ppm|j2k|--ratio 200,50,10
+39.9|nonregression/Bretagne1.ppm|j2k|--psnr 30,35,40 --levels 1
+39.9|nonregression/Bretagne1.ppm|j2k|--psnr 30,35,40 --blocks 16x16 --precincts 64x64
+50.5|nonregression/Bretagne2.ppm|j2k|--precincts 128x128,128x128,128x128 --ratio 100,20,2 --tiles 640x480 --blocks 32x32
+same|nonregression/Bretagne2.ppm|j2k|--tiles 127x127 --order PCRL
+same|nonregression/Bretagne2.ppm|j2k|--sop
+same|nonregression/Bretagne2.ppm|j2k|--eph --modes RESET,RESTART,SEGMARK
+33.7|nonregression/Bretagne2.ppm|j2k|--origin 150,300 --ratio 800
+44.7|nonregression/Cevennes1.bmp|j2k|--ratio 10
+45.0|nonregression/Cevennes2.ppm|jp2|--ratio 50
+49.9|nonregression/Rome.bmp|jp2|--psnr 30,35,50 --levels 2
+same|nonregression/random-issue-0005.tif|j2k|
+same|nonregression/tmp-issue-0062.raw|j2k|--raw 512,512,1,16,u,be
+same|nonregression/tmp-issue-0062.raw|j2k|--raw 512,512,1,16,s,be
+50.0|nonregression/X_4_2K_24_185_CBR_WB_000.tif|j2k|--profile cinema2k --target-bits 12
+47.7|nonregression/X_5_2K_24_235_CBR_STEM24_000.tif|j2k|--profile cinema2k --target-bits 12
+52.6|nonregression/X_6_2K_24_FULL_CBR_CIRCLE_000.tif|j2k|--profile cinema2k --target-bits 12
+44.9|nonregression/X_4_2K_24_185_CBR_WB_000.tif|j2k|--profile cinema2k-48 --target-bits 12
+40.9|nonregression/X_5_2K_24_235_CBR_STEM24_000.tif|j2k|--profile cinema2k-48 --target-bits 12
+47.4|nonregression/X_6_2K_24_FULL_CBR_CIRCLE_000.tif|j2k|--profile cinema2k-48 --target-bits 12
+75.3|nonregression/ElephantDream_4K.tif|j2k|--profile cinema4k --target-bits 12
+same|nonregression/issue141.rawl|j2k|--raw 2048,32,1,16,u,le
+84.0|nonregression/issue141.rawl|j2k|--raw 2048,32,1,16,u,le --irreversible
+same|nonregression/Bretagne2.ppm|j2k|--precincts 64x64
+same|nonregression/issue316.png|jp2|
+same|nonregression/pngsuite/basn6a08.png|jp2|--levels 5
+same|nonregression/issue203-8bpp-width1.bmp|jp2|
+same|nonregression/issue203-rle8.bmp|jp2|
+same|nonregression/issue203-32x32-y8.bmp|jp2|
+same|nonregression/issue203-33x33-y8.bmp|jp2|
+same|nonregression/issue203-34x34-y8.bmp|jp2|
+same|nonregression/issue203-35x35-y8.bmp|jp2|
+same|nonregression/issue203-32x32-bgr.bmp|jp2|
+same|nonregression/issue203-33x33-bgr.bmp|jp2|
+same|nonregression/issue203-34x34-bgr.bmp|jp2|
+same|nonregression/issue203-35x35-bgr.bmp|jp2|
+same|nonregression/issue203-32x32-y-rle8.bmp|jp2|
+same|nonregression/issue203-32x32-bgr-rle8.bmp|jp2|
+same|nonregression/issue203-32x32-y-rle4.bmp|jp2|
+same|nonregression/issue203-32x32-bgr-rle4.bmp|jp2|
+same|nonregression/issue203-32x32-bgra.bmp|jp2|
+same|nonregression/issue203-32x32-bgrx.bmp|jp2|
+same|nonregression/issue203-32x32-bgr16.bmp|jp2|
+same|nonregression/issue203-33x33-bgr16.bmp|jp2|
+same|nonregression/issue203-32x32-bgra16.bmp|jp2|
+same|nonregression/issue203-33x33-bgra16.bmp|jp2|
+same|nonregression/issue203-32x32-bgrx16.bmp|jp2|
+same|nonregression/issue203-33x33-bgrx16.bmp|jp2|
+same|nonregression/issue203-127x64-bgr16.bmp|jp2|
+same|nonregression/issue203-127x64-bgrx.bmp|jp2|
+same|nonregression/flower-minisblack-01.tif|jp2|
+same|nonregression/flower-minisblack-02.tif|jp2|
+same|nonregression/flower-minisblack-04.tif|jp2|
+same|nonregression/flower-minisblack-06.tif|jp2|
+same|nonregression/flower-minisblack-08.tif|jp2|
+same|nonregression/flower-minisblack-10.tif|jp2|
+same|nonregression/flower-minisblack-12.tif|jp2|
+same|nonregression/flower-minisblack-14.tif|jp2|
+same|nonregression/flower-minisblack-16.tif|jp2|
+same|nonregression/flower-rgb-contig-02.tif|jp2|
+same|nonregression/flower-rgb-contig-04.tif|jp2|
+same|nonregression/flower-rgb-contig-08.tif|jp2|
+same|nonregression/flower-rgb-contig-10.tif|jp2|
+same|nonregression/flower-rgb-contig-12.tif|jp2|
+same|nonregression/flower-rgb-contig-14.tif|jp2|
+same|nonregression/flower-rgb-contig-16.tif|jp2|
+same|nonregression/flower-rgb-planar-02.tif|jp2|
+same|nonregression/flower-rgb-planar-04.tif|jp2|
+same|nonregression/flower-rgb-planar-08.tif|jp2|
+same|nonregression/flower-rgb-planar-10.tif|jp2|
+same|nonregression/flower-rgb-planar-12.tif|jp2|
+same|nonregression/flower-rgb-planar-14.tif|jp2|
+same|nonregression/flower-rgb-planar-16.tif|jp2|
+same|nonregression/basn6a08.tif|jp2|
+same|nonregression/basn4a08.tif|jp2|
+same|nonregression/pngsuite/basn0g01.png|jp2|
+same|nonregression/pngsuite/basn0g02.png|jp2|
+same|nonregression/pngsuite/basn0g04.png|jp2|
+same|nonregression/pngsuite/basn0g08.png|jp2|
+same|nonregression/pngsuite/basn0g16.png|jp2|
+same|nonregression/pngsuite/basn2c08.png|jp2|
+same|nonregression/pngsuite/basn2c16.png|jp2|
+same|nonregression/pngsuite/basn3p01.png|jp2|
+same|nonregression/pngsuite/basn3p02.png|jp2|
+same|nonregression/pngsuite/basn3p04.png|jp2|
+same|nonregression/pngsuite/basn3p08.png|jp2|
+same|nonregression/pngsuite/basn4a08.png|jp2|
+same|nonregression/pngsuite/basn4a16.png|jp2|
+same|nonregression/pngsuite/basn6a16.png|jp2|
+same|nonregression/pngsuite/ftbbn0g01.png|jp2|
+same|nonregression/pngsuite/ftbbn0g02.png|jp2|
+same|nonregression/pngsuite/ftbbn0g04.png|jp2|
+same|nonregression/pngsuite/ftbbn2c16.png|jp2|
+same|nonregression/pngsuite/ftbbn3p08.png|jp2|
+same|nonregression/pngsuite/ftbgn2c16.png|jp2|
+same|nonregression/pngsuite/ftbgn3p08.png|jp2|
+same|nonregression/pngsuite/ftbrn2c08.png|jp2|
+same|nonregression/pngsuite/ftbwn0g16.png|jp2|
+same|nonregression/pngsuite/ftbwn3p08.png|jp2|
+same|nonregression/pngsuite/ftbyn3p08.png|jp2|
+same|nonregression/pngsuite/ftp0n0g08.png|jp2|
+same|nonregression/pngsuite/ftp0n2c08.png|jp2|
+same|nonregression/pngsuite/ftp0n3p08.png|jp2|
+same|nonregression/pngsuite/ftp1n3p08.png|jp2|
+same|nonregression/issue571.tif|j2k|
+same|nonregression/flower-minisblack-03.tif|jp2|
+same|nonregression/flower-minisblack-05.tif|jp2|
+same|nonregression/flower-minisblack-07.tif|jp2|
+same|nonregression/flower-minisblack-09.tif|jp2|
+same|nonregression/flower-minisblack-11.tif|jp2|
+same|nonregression/flower-minisblack-13.tif|jp2|
+same|nonregression/flower-minisblack-15.tif|jp2|
+fails|nonregression/issue843.ppm|jp2|
+same|nonregression/Bretagne2.ppm|j2k|--modes CAUSAL
+same|nonregression/Bretagne2.ppm|j2k|--modes BYPASS
+same|nonregression/Bretagne2.ppm|j2k|--modes RESET
+same|nonregression/Bretagne2.ppm|j2k|--modes RESTART
+same|nonregression/Bretagne2.ppm|j2k|--modes ERTERM
+same|nonregression/Bretagne2.ppm|j2k|--modes SEGMARK
+same|nonregression/Bretagne2.ppm|j2k|--modes BYPASS,RESTART
+same|nonregression/Bretagne2.ppm|j2k|--modes BYPASS,ERTERM
+same|nonregression/Bretagne2.ppm|j2k|--modes RESTART,ERTERM
+same|nonregression/Bretagne2.ppm|j2k|--modes BYPASS,RESTART,ERTERM
+same|nonregression/Bretagne2.ppm|j2k|--modes BYPASS,RESET,RESTART,CAUSAL,ERTERM,SEGMARK
+same|nonregression/Bretagne2.ppm|j2k|--ratio 700,53.8246894469852,38.6958466880406,27.8193625692756,20,1 --precincts 256x256,256x256,128x128,128x128,128x128,128x128 --order RPCL --levels 5 --tiles 1024x1024 --blocks 64x64 --sop --eph --modes BYPASS --lossless
+77.5|nonregression/X_4_2K_24_185_CBR_WB_000.tif|j2k|--profile imf2k
+84.7|nonregression/ElephantDream_4K.tif|j2k|--profile imf4k
+84.7|nonregression/ElephantDream_4K.tif|j2k|--profile imf8k
+same|nonregression/X_4_2K_24_185_CBR_WB_000.tif|j2k|--profile imf2k-rev
+same|nonregression/ElephantDream_4K.tif|j2k|--profile imf4k-rev
+same|nonregression/ElephantDream_4K.tif|j2k|--profile imf8k-rev
+same|nonregression/Bretagne2.ppm|j2k|--ht
+50.5|nonregression/Bretagne2.ppm|j2k|--ht --irreversible
+50.5|nonregression/Bretagne2.ppm|j2k|--ht --irreversible --plt
+fails|nonregression/bitfield_32_bpp_corrupt_colour_mask.bmp|jp2|
+same|nonregression/BMP_v5_with_ICC.bmp|jp2|
+same|nonregression/BMP_v5_with_ICC2.bmp|jp2|
+same|nonregression/Bretagne1.ppm|j2k|--order LRCP
+same|nonregression/Bretagne1.ppm|j2k|--order PCRL
+same|nonregression/Bretagne1.ppm|j2k|--order CPRL
+same|nonregression/Bretagne1.ppm|j2k|--order RLCP
+same|nonregression/Bretagne1.ppm|j2k|--order RPCL
+same|nonregression/Bretagne1.ppm|j2k|--order LRCP --tile-parts R --ratio 200,50,1 --lossless
+same|nonregression/Bretagne1.ppm|j2k|--order PCRL --tile-parts L --ratio 200,50,1 --lossless
+same|nonregression/Bretagne1.ppm|j2k|--order CPRL --tile-parts C --ratio 200,50,1 --lossless
+49.5|nonregression/Bretagne1.ppm|j2k|--order RLCP --tile-parts R --ratio 200,50,5
+42.9|nonregression/Bretagne1.ppm|j2k|--order RPCL --tile-parts L --ratio 200,50,10
+same|nonregression/Bretagne2.ppm|j2k|--ratio 700,53.8246894469852,38.6958466880406,27.8193625692756,20,1 --precincts 256x256,256x256,128x128,128x128,128x128,128x128 --order LRCP --levels 5 --tiles 1024x1024 --blocks 64x64 --sop --eph --modes BYPASS --lossless
+same|nonregression/Bretagne2.ppm|j2k|--ratio 700,53.8246894469852,38.6958466880406,27.8193625692756,20,1 --precincts 256x256,256x256,128x128,128x128,128x128,128x128 --order PCRL --levels 5 --tiles 1024x1024 --blocks 64x64 --sop --eph --modes BYPASS --lossless
+same|nonregression/Bretagne2.ppm|j2k|--ratio 700,53.8246894469852,38.6958466880406,27.8193625692756,20,1 --precincts 256x256,256x256,128x128,128x128,128x128,128x128 --order CPRL --levels 5 --tiles 1024x1024 --blocks 64x64 --sop --eph --modes BYPASS --lossless
+same|nonregression/Bretagne2.ppm|j2k|--ratio 700,53.8246894469852,38.6958466880406,27.8193625692756,20,1 --precincts 256x256,256x256,128x128,128x128,128x128,128x128 --order RLCP --levels 5 --tiles 1024x1024 --blocks 64x64 --sop --eph --modes BYPASS --lossless
+39.9|nonregression/246094.png|jp2|--psnr 40
+39.9|nonregression/246094.png|jp2|--psnr 40 --irreversible
+51.4|nonregression/basn4a08.tif|jp2|--irreversible --levels 0
+same|nonregression/basn4a08.tif|jp2|--irreversible
+51.4|nonregression/basn4a08.tif|j2k|--ht --irreversible --levels 0
+same|nonregression/basn4a08.tif|j2k|--ht --irreversible
+same|../baseline/conformance/c0p0_03r0.pgx|jp2|--irreversible --levels 0
+same|../baseline/conformance/c0p0_03r0.pgx|jp2|--irreversible
+same|../baseline/conformance/c0p0_03r0.pgx|j2k|--ht --irreversible --levels 0
+same|../baseline/conformance/c0p0_03r0.pgx|j2k|--ht --irreversible
+53.2|nonregression/basn6a08.tif|jp2|--irreversible --no-mct --levels 0
+same|nonregression/basn6a08.tif|jp2|--irreversible --no-mct
+52.9|nonregression/basn6a08.tif|jp2|--irreversible --levels 0
+56.1|nonregression/basn6a08.tif|jp2|--irreversible
+53.2|nonregression/basn6a08.tif|j2k|--ht --irreversible --no-mct --levels 0
+same|nonregression/basn6a08.tif|j2k|--ht --irreversible --no-mct
+52.9|nonregression/basn6a08.tif|j2k|--ht --irreversible --levels 0
+56.1|nonregression/basn6a08.tif|j2k|--ht --irreversible
+same|nonregression/signed-4bpp.tif|j2k|
+same|nonregression/cmyk.tif|jp2|--levels 0
+same|nonregression/mono_multi_layer_plt_tlm.tif|jp2|--tlm --ratio 2,1 --lossless
+same|nonregression/resolution.tif|jp2|
+38.1|nonregression/Bretagne1.ppm|j2k|--irreversible --qfactor 90

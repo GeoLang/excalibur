@@ -1,0 +1,2461 @@
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use rayon::prelude::*;
+
+use super::bits::BitReader;
+pub use super::carve::Carved;
+use super::carve::Carver;
+use super::geom::{self, Band, Level, Rect, Resolution};
+use super::packet_iter::{PacketIter, Wanted};
+use super::tagtree::{Leaf, Node, TagTree};
+use crate::codestream::{
+    BlockStyle, Cod, Codestream, ComponentCoding, HeaderParams, Progression, TilePart, markers,
+};
+use crate::error::{Error, Result};
+use crate::io::source;
+
+#[derive(Debug, Clone)]
+pub struct Few<T, const N: usize> {
+    held: [T; N],
+    #[allow(clippy::box_collection)]
+    more: Option<Box<Vec<T>>>,
+    len: u32,
+}
+
+impl<T: Default, const N: usize> Default for Few<T, N> {
+    fn default() -> Self {
+        Few {
+            held: std::array::from_fn(|_| T::default()),
+            more: None,
+            len: 0,
+        }
+    }
+}
+
+impl<T: Default, const N: usize> Few<T, N> {
+    pub fn push(&mut self, item: T) {
+        let n = self.len as usize;
+        match &mut self.more {
+            Some(more) => more.push(item),
+            None if n < N => {
+                self.held[n] = item;
+                self.len += 1;
+            }
+            None => {
+                let mut more = Vec::with_capacity(n + 1);
+                more.extend(self.held.iter_mut().map(std::mem::take));
+                more.push(item);
+                self.more = Some(Box::new(more));
+            }
+        }
+    }
+
+    pub fn grow(&mut self, n: usize) {
+        while self.len() < n {
+            self.push(T::default());
+        }
+    }
+
+    pub fn truncate(&mut self, n: usize) {
+        match &mut self.more {
+            Some(more) => more.truncate(n),
+            None => self.len = self.len.min(n as u32),
+        }
+    }
+}
+
+impl<T, const N: usize> std::ops::Deref for Few<T, N> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match &self.more {
+            Some(more) => more,
+            None => &self.held[..self.len as usize],
+        }
+    }
+}
+
+impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        match &mut self.more {
+            Some(more) => more,
+            None => &mut self.held[..self.len as usize],
+        }
+    }
+}
+
+impl<T, const N: usize> IntoIterator for Few<T, N> {
+    type Item = T;
+    type IntoIter =
+        std::iter::Chain<std::iter::Take<std::array::IntoIter<T, N>>, std::vec::IntoIter<T>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let held = if self.more.is_none() {
+            self.len as usize
+        } else {
+            0
+        };
+        let more = self.more.map_or_else(Vec::new, |m| *m);
+        self.held.into_iter().take(held).chain(more)
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a Few<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Segment {
+    pub passes: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Span {
+    pub(crate) at: usize,
+    pub(crate) len: u32,
+    pub(crate) seg: u16,
+    pub(crate) passes: u16,
+}
+
+impl Span {
+    pub(crate) fn range(&self) -> Range<usize> {
+        self.at..self.at + self.len as usize
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CodeBlock {
+    pub rect: Rect,
+    pub included: bool,
+    pub zero_bitplanes: u32,
+    pub lblock: u32,
+    pub passes: u32,
+    pub ht: Option<bool>,
+    pub coded: bool,
+    pub segments: Few<Segment, 0>,
+    pub(crate) spans: Few<Span, 1>,
+}
+
+impl Default for CodeBlock {
+    fn default() -> Self {
+        CodeBlock {
+            rect: Rect::default(),
+            included: false,
+            zero_bitplanes: 0,
+            lblock: 3,
+            passes: 0,
+            ht: None,
+            coded: false,
+            segments: Few::default(),
+            spans: Few::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PrecinctBand {
+    pub blocks_wide: usize,
+    pub blocks: Carved<CodeBlock>,
+    trees: TagTree,
+}
+
+impl PrecinctBand {
+    #[cfg_attr(
+        not(all(feature = "gpu", not(target_family = "wasm"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn block_count(&self) -> usize {
+        let tree = self.trees.as_sparse();
+        tree.map_or(self.blocks.len(), |tree| tree.width * tree.height)
+    }
+
+    #[cfg_attr(
+        not(all(feature = "gpu", not(target_family = "wasm"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn block_number(&self, at: usize) -> usize {
+        let tree = self.trees.as_sparse();
+        tree.map_or(at, |tree| tree.numbers[at])
+    }
+
+    fn include(&mut self, k: usize, block: CodeBlock) -> usize {
+        let tree = self.trees.as_sparse_mut().expect("a sparse precinct");
+        let at = tree.places.len();
+        tree.places.insert(k, at);
+        tree.numbers.push(k);
+        if at == self.blocks.len() {
+            let mut blocks: Vec<CodeBlock> = std::mem::take(&mut self.blocks).into_iter().collect();
+            blocks.resize_with((2 * at).max(4), CodeBlock::default);
+            self.blocks = blocks.into();
+        }
+        self.blocks[at] = block;
+        at
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Precinct {
+    pub bands: Carved<PrecinctBand>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TileComponent {
+    pub rect: Rect,
+    pub dx: u32,
+    pub dy: u32,
+    pub coding: ComponentCoding,
+    pub levels: Vec<Level>,
+    pub resolutions: Vec<Resolution>,
+    pub precincts: Vec<Vec<Precinct>>,
+    precinct_places: Option<Vec<HashMap<u32, usize>>>,
+}
+
+pub fn tile_headers(cs: &Codestream, tile: u32) -> Vec<&HeaderParams> {
+    cs.parts(tile).map(|p| &p.header).collect()
+}
+
+pub fn tile_coding(cs: &Codestream, tile: u32, c: u16) -> Result<(ComponentCoding, Vec<Level>)> {
+    let headers = tile_headers(cs, tile);
+    let tile_winner = headers
+        .iter()
+        .find_map(|h| h.coc.get(&c).map(|x| &x.coding))
+        .or_else(|| {
+            headers
+                .iter()
+                .find_map(|h| h.cod.as_ref().map(|x| &x.coding))
+        });
+    let main_cod = &cs
+        .main
+        .cod
+        .as_ref()
+        .expect("COD checked during parse")
+        .coding;
+    let main_winner = cs.main.coc.get(&c).map_or(main_cod, |x| &x.coding);
+    let mut coding = tile_winner.unwrap_or(main_winner).clone();
+    let dfs = match main_winner.decomposition_index {
+        Some(i) => Some(
+            cs.main
+                .part2
+                .dfs
+                .iter()
+                .find(|d| d.index == i as u16)
+                .ok_or_else(|| Error::invalid("COD", format!("refers to missing DFS {i}")))?,
+        ),
+        None => None,
+    };
+    let ads = match tile_winner.and_then(|t| t.decomposition_index) {
+        Some(i) => Some(
+            headers
+                .iter()
+                .flat_map(|h| h.part2.ads.iter())
+                .chain(cs.main.part2.ads.iter())
+                .find(|a| a.index == i)
+                .ok_or_else(|| Error::invalid("COD", format!("refers to missing ADS {i}")))?,
+        ),
+        None => None,
+    };
+    let levels = [tile_winner, Some(main_winner), Some(main_cod)]
+        .into_iter()
+        .flatten()
+        .find(|x| x.decomposition_index.is_none())
+        .map_or_else(|| dfs.map_or(0, |d| d.splits.len()), |x| x.levels as usize)
+        .min(32);
+    coding.levels = levels as u8;
+    let last = coding.precincts.last().copied().unwrap_or((15, 15));
+    coding.precincts.resize(levels + 1, last);
+    let empty: &[u8] = &[];
+    let tree = geom::decomposition(
+        levels as u32,
+        dfs.map_or(empty, |d| &d.splits),
+        ads.map_or(empty, |a| &a.sublevels),
+        ads.map_or(empty, |a| &a.structure),
+    );
+    Ok((coding, tree))
+}
+
+#[derive(Debug, Clone)]
+pub struct Tile {
+    pub index: u32,
+    pub rect: Rect,
+    pub components: Vec<TileComponent>,
+    pub layers: u16,
+    pub packets: usize,
+    pub bytes_used: usize,
+    pub bytes_total: usize,
+    pub warnings: Vec<Error>,
+    pub(crate) has_corrupt_block: Arc<AtomicBool>,
+}
+
+impl Tile {
+    pub(super) fn has_more_precincts_than_bytes(&self) -> bool {
+        self.components.iter().any(|c| c.precinct_places.is_some())
+    }
+
+    pub(super) fn corrupt_block_error(&self) -> Option<Error> {
+        let detail = || format!("a corrupt block in tile {}", self.index);
+        let is_corrupt = self.has_corrupt_block.load(Ordering::Relaxed);
+        is_corrupt.then(|| Error::invalid("HT code-block", detail()))
+    }
+}
+
+impl TileComponent {
+    #[inline]
+    fn precinct_mut(&mut self, r: usize, p: u32) -> Option<(&mut Precinct, &Resolution)> {
+        let res = self.resolutions.get(r)?;
+        let precincts = &mut self.precincts[r];
+        let at = match &mut self.precinct_places {
+            None => p as usize,
+            Some(_) if p >= res.precinct_count() => return None,
+            Some(places) => *places[r].entry(p).or_insert_with(|| {
+                precincts.push(Precinct::default());
+                precincts.len() - 1
+            }),
+        };
+        Some((precincts.get_mut(at)?, res))
+    }
+
+    fn build(&mut self, r: usize, p: usize) {
+        let style = self.coding.block_style;
+        let (Some(res), Some(prec)) = (
+            self.resolutions.get(r),
+            self.precincts.get_mut(r).and_then(|v| v.get_mut(p)),
+        ) else {
+            return;
+        };
+        if prec.bands.is_empty() {
+            *prec = build_precinct(res, p as u32, style);
+        }
+    }
+}
+
+struct BlockGrid<'a> {
+    band: &'a Band,
+    precinct: Rect,
+    first: (i64, i64),
+    wide: usize,
+    high: usize,
+}
+
+impl BlockGrid<'_> {
+    #[inline]
+    fn new<'a>(res: &Resolution, p: u32, band: &'a Band) -> Option<BlockGrid<'a>> {
+        let precinct = res.precinct_in_band(p, band);
+        if precinct.is_empty() {
+            return None;
+        }
+        let (ax, ay) = (band.ax as i64, band.ay as i64);
+        let first_column = (precinct.x0 as i64 - ax) >> band.cb_w;
+        let first_row = (precinct.y0 as i64 - ay) >> band.cb_h;
+        let columns_end = -((ax - precinct.x1 as i64) >> band.cb_w);
+        let rows_end = -((ay - precinct.y1 as i64) >> band.cb_h);
+        Some(BlockGrid {
+            band,
+            precinct,
+            first: (first_column, first_row),
+            wide: (columns_end - first_column) as usize,
+            high: (rows_end - first_row) as usize,
+        })
+    }
+
+    #[inline]
+    fn rect(&self, column: usize, row: usize) -> Rect {
+        let (band, precinct) = (self.band, &self.precinct);
+        let (ax, ay) = (band.ax as i64, band.ay as i64);
+        let (i, j) = (self.first.0 + column as i64, self.first.1 + row as i64);
+        Rect {
+            x0: ((i << band.cb_w) + ax).max(precinct.x0 as i64) as u32,
+            y0: ((j << band.cb_h) + ay).max(precinct.y0 as i64) as u32,
+            x1: (((i + 1) << band.cb_w) + ax).min(precinct.x1 as i64) as u32,
+            y1: (((j + 1) << band.cb_h) + ay).min(precinct.y1 as i64) as u32,
+        }
+    }
+}
+
+fn precinct_blocks(res: &Resolution, p: u32) -> u64 {
+    let grids = res.bands.iter().filter_map(|b| BlockGrid::new(res, p, b));
+    grids.map(|grid| grid.wide as u64 * grid.high as u64).sum()
+}
+
+fn reserve_precincts(tile: &Tile) -> Result<()> {
+    let mut blocks = 0u64;
+    for tc in &tile.components {
+        for (r, row) in tc.precincts.iter().enumerate() {
+            for (p, prec) in row.iter().enumerate() {
+                if prec.bands.is_empty() {
+                    blocks += precinct_blocks(&tc.resolutions[r], p as u32);
+                }
+            }
+        }
+    }
+    // A block with its tag tree leaves takes about twice its own size.
+    crate::reserve_bounded(blocks.saturating_mul(2 * size_of::<CodeBlock>() as u64 + 48))
+}
+
+#[derive(Default)]
+struct Carvers {
+    bands: Carver<PrecinctBand>,
+    blocks: Carver<CodeBlock>,
+    nodes: Carver<Node>,
+}
+
+thread_local! {
+    static CARVERS: std::cell::RefCell<Carvers> = std::cell::RefCell::default();
+}
+
+fn fixed_block_coder(style: BlockStyle) -> Option<bool> {
+    (!style.ht_mixed()).then_some(style.ht())
+}
+
+fn sparse_precinct(res: &Resolution, p: u32) -> Precinct {
+    let bands = res.bands.iter().map(|band| {
+        BlockGrid::new(res, p, band).map_or_else(PrecinctBand::default, |grid| PrecinctBand {
+            blocks_wide: grid.wide,
+            blocks: Carved::default(),
+            trees: TagTree::sparse(grid.wide, grid.high),
+        })
+    });
+    Precinct {
+        bands: bands.collect::<Vec<_>>().into(),
+    }
+}
+
+fn build_precinct(res: &Resolution, p: u32, style: BlockStyle) -> Precinct {
+    CARVERS.with_borrow_mut(|c| build_precinct_from(c, res, p, style))
+}
+
+fn build_precinct_from(c: &mut Carvers, res: &Resolution, p: u32, style: BlockStyle) -> Precinct {
+    let Carvers {
+        bands,
+        blocks,
+        nodes,
+    } = c;
+    let bands = bands.carve(res.bands.len(), |bi| {
+        let Some(grid) = BlockGrid::new(res, p, &res.bands[bi]) else {
+            return PrecinctBand::default();
+        };
+        let (w, h) = (grid.wide, grid.high);
+        let ht = fixed_block_coder(style);
+        let blocks = blocks.carve(w * h, |k| CodeBlock {
+            rect: grid.rect(k % w, k / w),
+            ht,
+            ..CodeBlock::default()
+        });
+        PrecinctBand {
+            blocks_wide: w,
+            blocks,
+            trees: TagTree::carved(|n, node| nodes.carve(n, |_| node), w, h),
+        }
+    });
+    Precinct { bands }
+}
+
+fn segment_capacity(style: BlockStyle, first: u32, index: usize) -> u32 {
+    if style.terminate_all() {
+        1
+    } else if style.bypass() {
+        if index == 0 {
+            first
+        } else if index % 2 == 1 {
+            2
+        } else {
+            1
+        }
+    } else {
+        u32::MAX
+    }
+}
+
+fn read_passes(bits: &mut BitReader) -> Result<u32> {
+    if !bits.bit()? {
+        return Ok(1);
+    }
+    if !bits.bit()? {
+        return Ok(2);
+    }
+    let v = bits.bits(2)?;
+    if v != 3 {
+        return Ok(3 + v);
+    }
+    let v = bits.bits(5)?;
+    if v != 31 {
+        return Ok(6 + v);
+    }
+    Ok(37 + bits.bits(7)?)
+}
+
+pub(crate) fn sort_key(fields: [u32; 4]) -> u128 {
+    fields.iter().fold(0, |key, &f| key << 32 | f as u128)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PacketId {
+    pub(crate) p: u32,
+    pub(crate) layer: u16,
+    pub(crate) c: u16,
+    pub(crate) r: u8,
+}
+
+pub(crate) struct OrderComponent<'a> {
+    pub(crate) resolutions: &'a [Resolution],
+    pub(crate) dx: u32,
+    pub(crate) dy: u32,
+}
+
+pub(crate) type OrderEntry = (Progression, u32, u32, usize, usize, u16);
+
+fn order_components(tile: &Tile) -> Vec<OrderComponent<'_>> {
+    tile.components
+        .iter()
+        .map(|tc| OrderComponent {
+            resolutions: &tc.resolutions,
+            dx: tc.dx,
+            dy: tc.dy,
+        })
+        .collect()
+}
+
+fn resolution_packets<'a>(
+    comps: &'a [OrderComponent],
+    components: Range<usize>,
+    r: u32,
+) -> impl Iterator<Item = PacketId> + Clone + 'a {
+    let comps = comps.iter().enumerate();
+    comps
+        .take(components.end)
+        .skip(components.start)
+        .flat_map(move |(c, tc)| {
+            let res = tc.resolutions.iter().find(|res| res.r == r);
+            (0..res.map_or(0, Resolution::precinct_count)).map(move |p| PacketId {
+                p,
+                layer: 0,
+                c: c as u16,
+                r: r as u8,
+            })
+        })
+}
+
+struct PacketList {
+    packets: Vec<PacketId>,
+    seen: Option<HashSet<PacketId>>,
+    limit: usize,
+}
+
+impl PacketList {
+    fn push_layers(&mut self, layers: u16, group: impl Iterator<Item = PacketId> + Clone) {
+        for layer in 0..layers {
+            for id in group.clone() {
+                if self.packets.len() >= self.limit {
+                    return;
+                }
+                let id = PacketId { layer, ..id };
+                if self.seen.as_mut().is_none_or(|seen| seen.insert(id)) {
+                    self.packets.push(id);
+                }
+            }
+        }
+    }
+}
+
+type PrecinctGrid<'a> = (usize, &'a OrderComponent<'a>, &'a Resolution);
+
+fn first_by_position<'a>(
+    grids: &[PrecinctGrid<'a>],
+    cell: impl Fn(PrecinctGrid<'a>, u32) -> (u128, PacketId),
+    limit: usize,
+) -> Vec<(u128, PacketId)> {
+    let next = |grid: usize, p: u32| {
+        (p < grids[grid].2.precinct_count()).then(|| {
+            let (key, _) = cell(grids[grid], p);
+            Reverse((key, grid, p))
+        })
+    };
+    let mut heads: BinaryHeap<_> = (0..grids.len()).filter_map(|grid| next(grid, 0)).collect();
+    let mut cells = Vec::new();
+    while cells.len() < limit
+        && let Some(Reverse((_, grid, p))) = heads.pop()
+    {
+        cells.push(cell(grids[grid], p));
+        heads.extend(next(grid, p + 1));
+    }
+    cells
+}
+
+fn packets_by_position(
+    rect: Rect,
+    comps: &[OrderComponent],
+    resolutions: Range<u32>,
+    components: Range<usize>,
+    key: impl Fn(u32, u32, u32, u32) -> [u32; 4],
+    limit: usize,
+) -> Vec<(u128, PacketId)> {
+    let numbered = comps.iter().enumerate();
+    let grids = numbered
+        .take(components.end)
+        .skip(components.start)
+        .flat_map(|(c, tc)| tc.resolutions.iter().map(move |res| (c, tc, res)))
+        .filter(|(_, _, res)| resolutions.contains(&res.r));
+    let cell = |(c, tc, res): (usize, &OrderComponent, &Resolution), p: u32| {
+        let (m, n) = res.precinct_cell(p);
+        let ux = (m << res.ppx) + res.ax as i64;
+        let uy = (n << res.ppy) + res.ay as i64;
+        let x = if ux < res.rect.x0 as i64 {
+            rect.x0 as u64
+        } else {
+            ((m.max(0) as u64) << (res.ppx + res.hshift).min(63))
+                .saturating_mul(tc.dx as u64)
+                .saturating_add(res.ax as u64)
+        };
+        let y = if uy < res.rect.y0 as i64 {
+            rect.y0 as u64
+        } else {
+            ((n.max(0) as u64) << (res.ppy + res.vshift).min(63))
+                .saturating_mul(tc.dy as u64)
+                .saturating_add(res.ay as u64)
+        };
+        let on_grid = |v: u64| v.min(u32::MAX as u64) as u32;
+        let id = PacketId {
+            p,
+            layer: 0,
+            c: c as u16,
+            r: res.r as u8,
+        };
+        (sort_key(key(res.r, on_grid(y), on_grid(x), c as u32)), id)
+    };
+    let count: u64 = grids.clone().map(|g| g.2.precinct_count() as u64).sum();
+    if count > limit as u64 {
+        return first_by_position(&grids.collect::<Vec<_>>(), cell, limit);
+    }
+    let mut cells = Vec::new();
+    for grid in grids {
+        cells.extend((0..grid.2.precinct_count()).map(|p| cell(grid, p)));
+    }
+    cells.sort_by_key(|(k, _)| *k);
+    cells
+}
+
+pub(crate) fn packet_order(
+    rect: Rect,
+    comps: &[OrderComponent],
+    entries: &[OrderEntry],
+    limit: usize,
+) -> Vec<PacketId> {
+    let mut list = PacketList {
+        packets: Vec::new(),
+        seen: (entries.len() > 1).then(HashSet::new),
+        limit,
+    };
+    for &(prog, rs, re, cs, ce, le) in entries {
+        let cells = match prog {
+            Progression::Lrcp => {
+                let every = (rs..re).flat_map(|r| resolution_packets(comps, cs..ce, r));
+                list.push_layers(le, every);
+                continue;
+            }
+            Progression::Rlcp => {
+                for r in rs..re {
+                    list.push_layers(le, resolution_packets(comps, cs..ce, r));
+                }
+                continue;
+            }
+            Progression::Rpcl => packets_by_position(
+                rect,
+                comps,
+                rs..re,
+                cs..ce,
+                |r, y, x, c| [r, y, x, c],
+                limit,
+            ),
+            Progression::Pcrl => packets_by_position(
+                rect,
+                comps,
+                rs..re,
+                cs..ce,
+                |r, y, x, c| [y, x, c, r],
+                limit,
+            ),
+            Progression::Cprl => packets_by_position(
+                rect,
+                comps,
+                rs..re,
+                cs..ce,
+                |r, y, x, c| [c, y, x, r],
+                limit,
+            ),
+        };
+        for same_position in cells.chunk_by(|a, b| a.0 == b.0) {
+            list.push_layers(le, same_position.iter().map(|&(_, id)| id));
+        }
+    }
+    list.packets
+}
+
+pub fn read_tile(cs: &Codestream, data: &[u8], tile_index: u32) -> Result<Tile> {
+    read_tile_spans(cs, data, tile_index, None, None)
+}
+
+pub(crate) type Need<'a> = &'a (dyn Fn(&Tile) -> Option<Vec<Vec<Vec<bool>>>> + Sync);
+
+pub(crate) fn read_tile_lazy(
+    cs: &Codestream,
+    data: &[u8],
+    tile_index: u32,
+    reduce: u32,
+    need: Need,
+) -> Result<Tile> {
+    let mut tile = read_tile_spans(cs, data, tile_index, None, Some(need))?;
+    super::image::tolerate(cs, &mut tile, reduce);
+    Ok(tile)
+}
+
+pub(crate) fn read_planned_tile(
+    cs: &Codestream,
+    data: &[u8],
+    tile_index: u32,
+    reduce: u32,
+    need: Need,
+    plan: TilePlan,
+) -> Result<Option<Tile>> {
+    let mut tile = read_packets(cs, data, tile_index, None, Some(need), false, Some(plan))?;
+    if let Some(tile) = &mut tile {
+        super::image::tolerate(cs, tile, reduce);
+    }
+    Ok(tile)
+}
+
+impl CodeBlock {
+    pub(super) fn cut(&mut self, keep: u32) {
+        if self.passes <= keep {
+            return;
+        }
+        let (mut left, mut n) = (keep, 0);
+        for s in self.segments.iter_mut() {
+            if left == 0 {
+                break;
+            }
+            s.passes = s.passes.min(left);
+            left -= s.passes;
+            n += 1;
+        }
+        self.segments.truncate(n);
+        let (mut left, mut n) = (keep, 0);
+        for s in self.spans.iter_mut() {
+            if left == 0 {
+                break;
+            }
+            s.passes = (s.passes as u32).min(left) as u16;
+            left -= s.passes as u32;
+            n += 1;
+        }
+        self.spans.truncate(n);
+        self.passes = keep;
+    }
+
+    pub(super) fn cut_ht(&mut self, coded: u32, spare: u32) {
+        // Passes and bytes of each segment: cleanup and refinement in turn.
+        let mut parts: Vec<(u32, u64)> = Vec::new();
+        let mut add = |seg: usize, passes: u32, len: u64| {
+            if parts.len() <= seg {
+                parts.resize(seg + 1, (0, 0));
+            }
+            parts[seg].0 += passes;
+            parts[seg].1 += len;
+        };
+        for s in self.spans.iter() {
+            add(s.seg as usize, s.passes as u32, s.len as u64);
+        }
+        for (i, s) in self.segments.iter().enumerate() {
+            add(i, s.passes, s.data.len() as u64);
+        }
+        let mut kept = 0;
+        for (set, part) in parts.chunks(2).enumerate() {
+            let Some(low) = coded.checked_sub(1 + set as u32) else {
+                return;
+            };
+            let cleanup = part[0];
+            kept += cleanup.0;
+            if cleanup.1 > 0 && low <= spare {
+                return self.cut(kept);
+            }
+            let Some(&(passes, bytes)) = part.get(1) else {
+                return;
+            };
+            kept += passes;
+            if cleanup.1 > 0 && bytes > 0 && passes == 2 && low > 0 && low - 1 <= spare {
+                return self.cut(kept);
+            }
+        }
+    }
+}
+
+fn plm_records(cs: &Codestream, data: &[u8]) -> Vec<Vec<u8>> {
+    let mut plm = cs.plm.clone();
+    plm.sort_by_key(|(z, _)| *z);
+    let mut all = plm
+        .iter()
+        .flat_map(|(_, r)| data[r.clone()].iter().copied());
+    let mut out = Vec::new();
+    while let Some(n) = all.next() {
+        out.push(all.by_ref().take(n as usize).collect());
+    }
+    out
+}
+
+fn plt_lengths(cs: &Codestream, data: &[u8], parts: &[&TilePart]) -> Option<Vec<usize>> {
+    let plm = plm_records(cs, data);
+    let mut out = Vec::new();
+    for p in parts {
+        let mut plt = p.plt.clone();
+        plt.sort_by_key(|(z, _)| *z);
+        if plt.windows(2).any(|s| s[0].0 == s[1].0) {
+            return None;
+        }
+        let bytes: Vec<u8> = if plt.is_empty() {
+            let i = cs.tile_parts.iter().position(|q| q.offset == p.offset)?;
+            plm.get(i)?.clone()
+        } else {
+            plt.iter()
+                .flat_map(|(_, r)| data[r.clone()].iter().copied())
+                .collect()
+        };
+        let start = out.len();
+        let mut v = 0usize;
+        for b in bytes {
+            v = v.checked_mul(128)? | (b & 0x7F) as usize;
+            if b & 0x80 == 0 {
+                out.push(v);
+                v = 0;
+            }
+        }
+        let sum = out[start..]
+            .iter()
+            .try_fold(0usize, |a, &n| a.checked_add(n));
+        if out.len() == start || v != 0 || sum != Some(p.data.len()) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketSpan {
+    pub layer: u16,
+    pub resolution: u32,
+    pub component: usize,
+    pub precinct: u32,
+    pub end: usize,
+}
+
+pub fn packet_spans(cs: &Codestream, data: &[u8], tile_index: u32) -> Result<Vec<PacketSpan>> {
+    let mut spans = Vec::new();
+    read_tile_spans(cs, data, tile_index, Some(&mut spans), None)?;
+    Ok(spans.into_iter().map(|(s, _)| s).collect())
+}
+
+pub fn packet_lengths(
+    cs: &Codestream,
+    data: &[u8],
+    tile_index: u32,
+) -> Result<(Tile, Vec<(PacketSpan, Lengths)>)> {
+    let mut spans = Vec::new();
+    let tile = read_tile_spans(cs, data, tile_index, Some(&mut spans), None)?;
+    Ok((tile, spans))
+}
+
+type Piece<'a> = (usize, &'a [u8], Option<Range<usize>>);
+
+pub(crate) struct TilePlan {
+    tile: Tile,
+    wanted: Vec<Vec<Vec<bool>>>,
+    lengths: Vec<usize>,
+    packets: TilePackets,
+}
+
+pub(crate) struct TilePackets {
+    ids: Vec<PacketId>,
+    // packets left out before each listed one, which only packet lengths can step over
+    skipped: Option<Vec<usize>>,
+}
+
+struct PlacedPacket {
+    id: PacketId,
+    skipped: usize,
+    at: usize,
+    len: Option<usize>,
+}
+
+impl TilePackets {
+    fn skipped_before(&self, index: usize) -> usize {
+        self.skipped.as_ref().map_or(0, |skipped| skipped[index])
+    }
+
+    fn placed<'a>(&'a self, lengths: &'a [usize]) -> impl Iterator<Item = PlacedPacket> + 'a {
+        let (mut number, mut at) = (0, 0);
+        self.ids.iter().enumerate().map(move |(index, &id)| {
+            let skipped = self.skipped_before(index);
+            at += bytes_of(lengths, number, skipped);
+            number += skipped;
+            let len = lengths.get(number).copied();
+            let placed = PlacedPacket {
+                id,
+                skipped,
+                at,
+                len,
+            };
+            number += 1;
+            at += len.unwrap_or(0);
+            placed
+        })
+    }
+}
+
+fn bytes_of(lengths: &[usize], number: usize, packets: usize) -> usize {
+    let end = (number + packets).min(lengths.len());
+    lengths[number.min(end)..end].iter().sum()
+}
+
+pub(crate) fn wanted_spans(
+    cs: &Codestream,
+    data: &[u8],
+    tile_index: u32,
+    need: Need,
+) -> Result<(Vec<Range<usize>>, Option<TilePlan>)> {
+    let parts: Vec<_> = cs.parts(tile_index).collect();
+    let whole: Vec<Range<usize>> = parts.iter().map(|p| p.data.clone()).collect();
+    if !cs.ppm.is_empty() || parts.iter().any(|p| !p.ppt.is_empty()) {
+        return Ok((whole, None));
+    }
+    if cs.plm.is_empty() && parts.iter().all(|p| p.plt.is_empty()) {
+        return Ok((whole, None));
+    }
+    let tile = tile_shell(cs, tile_index, &parts, data.len())?;
+    let Some(wanted) = need(&tile) else {
+        return Ok((whole, None));
+    };
+    let total: usize = whole.iter().map(Range::len).sum();
+    let layers = tile_cod(cs, &parts)
+        .layers
+        .min(total.min(u16::MAX as usize) as u16);
+    let Some(lengths) = plt_lengths(cs, data, &parts) else {
+        return Ok((whole, None));
+    };
+    let entries = order_entries(cs, &tile, &parts, layers)?;
+    let packets = wanted_packets(&tile, &entries, data.len(), &wanted, Some(&lengths));
+    let mut spans = Vec::new();
+    for packet in packets.placed(&lengths) {
+        let (id, pos) = (packet.id, packet.at);
+        let Some(len) = packet.len else {
+            spans.extend(file_spans(&whole, pos..total));
+            break;
+        };
+        let want = wanted[id.c as usize]
+            .get(id.r as usize)
+            .and_then(|r| r.get(id.p as usize));
+        if want != Some(&false) {
+            spans.extend(file_spans(&whole, pos..pos + len));
+        }
+        if pos + len >= total {
+            break;
+        }
+    }
+    let plan = TilePlan {
+        tile,
+        wanted,
+        lengths,
+        packets,
+    };
+    Ok((spans, Some(plan)))
+}
+
+fn file_spans(parts: &[Range<usize>], packet_bytes: Range<usize>) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut base = 0;
+    for part in parts {
+        let from = packet_bytes.start.max(base);
+        let to = packet_bytes.end.min(base + part.len());
+        if from < to {
+            out.push(part.start + from - base..part.start + to - base);
+        }
+        base += part.len();
+    }
+    out
+}
+
+fn tile_cod<'a>(cs: &'a Codestream, parts: &[&'a TilePart]) -> &'a Cod {
+    parts
+        .iter()
+        .find_map(|p| p.header.cod.as_ref())
+        .or(cs.main.cod.as_ref())
+        .expect("COD checked during parse")
+}
+
+fn tile_shell(
+    cs: &Codestream,
+    tile_index: u32,
+    parts: &[&TilePart],
+    most_packets: usize,
+) -> Result<Tile> {
+    let siz = &cs.siz;
+    let rect = geom::tile_rect(siz, tile_index);
+    let cod = tile_cod(cs, parts);
+    let mut components = Vec::with_capacity(siz.components.len());
+    for (c, comp) in siz.components.iter().enumerate() {
+        let (coding, levels) = tile_coding(cs, tile_index, c as u16)?;
+        let tcr = geom::tile_component_rect(rect, comp.dx, comp.dy);
+        let resolutions = geom::shaped_resolutions(
+            tcr,
+            &geom::CodingShape {
+                anchor: if cs.siz.is_part2() {
+                    cod.anchor()
+                } else {
+                    (0, 0)
+                },
+                levels: &levels,
+                precincts: &coding.precincts,
+                xcb: coding.block_width_exp as u32,
+                ycb: coding.block_height_exp as u32,
+            },
+        );
+        let count: u64 = resolutions.iter().map(|r| r.precinct_count() as u64).sum();
+        let is_listed_whole = count <= most_packets as u64;
+        if is_listed_whole {
+            crate::reserve(count * size_of::<Precinct>() as u64)?;
+        }
+        let precincts = resolutions
+            .iter()
+            .map(|res| {
+                let listed = if is_listed_whole {
+                    res.precinct_count()
+                } else {
+                    0
+                };
+                (0..listed).map(|_| Precinct::default()).collect()
+            })
+            .collect();
+        let precinct_places =
+            (!is_listed_whole).then(|| resolutions.iter().map(|_| HashMap::new()).collect());
+        components.push(TileComponent {
+            rect: tcr,
+            dx: comp.dx as u32,
+            dy: comp.dy as u32,
+            coding,
+            levels,
+            resolutions,
+            precincts,
+            precinct_places,
+        });
+    }
+    let tile = Tile {
+        index: tile_index,
+        rect,
+        components,
+        layers: cod.layers,
+        packets: 0,
+        bytes_used: 0,
+        bytes_total: 0,
+        warnings: Vec::new(),
+        has_corrupt_block: Arc::default(),
+    };
+    super::image::check_tile(cs, &tile, cod.mct)?;
+    Ok(tile)
+}
+
+pub(super) fn main_header_fails(cs: &Codestream, tile_index: u32) -> bool {
+    let parts: Vec<_> = cs.parts(tile_index).collect();
+    let has_headers = parts.iter().any(|p| p.header != HeaderParams::default());
+    let entries = || {
+        let tile = tile_shell(cs, tile_index, &parts, 0)?;
+        order_entries(cs, &tile, &parts, tile.layers)
+    };
+    !has_headers && entries().is_err()
+}
+
+// grok decodes at most this many progression changes in a tile
+const MAX_PROGRESSION_CHANGES: usize = 33;
+
+fn order_entries(
+    cs: &Codestream,
+    tile: &Tile,
+    parts: &[&TilePart],
+    layers: u16,
+) -> Result<Vec<OrderEntry>> {
+    let cod = tile_cod(cs, parts);
+    let poc: Vec<_> = {
+        let tile_poc: Vec<_> = parts.iter().flat_map(|p| p.header.poc.iter()).collect();
+        if !tile_poc.is_empty() {
+            tile_poc
+        } else {
+            cs.main.poc.iter().collect()
+        }
+    };
+    let max_r = tile
+        .components
+        .iter()
+        .map(|c| c.coding.levels as u32 + 1)
+        .max()
+        .unwrap_or(1);
+    if poc.is_empty() {
+        let every = (cod.progression, 0, max_r, 0, tile.components.len(), layers);
+        return Ok(vec![every]);
+    }
+    if poc.len() > MAX_PROGRESSION_CHANGES {
+        return Err(Error::invalid(
+            "POC",
+            format!("{} progression changes", poc.len()),
+        ));
+    }
+    poc.iter()
+        .map(|e| {
+            if e.resolution_start as u32 >= max_r {
+                return Err(Error::invalid(
+                    "POC",
+                    format!("resolution {} of {max_r}", e.resolution_start),
+                ));
+            }
+            Ok((
+                e.progression,
+                e.resolution_start as u32,
+                e.resolution_end as u32,
+                e.component_start as usize,
+                e.component_end as usize,
+                e.layer_end.min(layers),
+            ))
+        })
+        .collect()
+}
+
+fn packet_count(tile: &Tile, entries: &[OrderEntry]) -> u64 {
+    let mut count = 0u64;
+    for (c, component) in tile.components.iter().enumerate() {
+        for (r, resolution) in component.resolutions.iter().enumerate() {
+            let layers = entries
+                .iter()
+                .filter(|e| (e.1..e.2).contains(&(r as u32)) && (e.3..e.4).contains(&c))
+                .map(|e| e.5 as u64)
+                .max();
+            count = count.saturating_add(layers.unwrap_or(0) * resolution.precinct_count() as u64);
+        }
+    }
+    count
+}
+
+fn is_wanted(wanted: &Wanted, id: &PacketId) -> bool {
+    let precincts = wanted[id.c as usize].get(id.r as usize);
+    precincts.and_then(|r| r.get(id.p as usize)) != Some(&false)
+}
+
+fn wanted_packets(
+    tile: &Tile,
+    entries: &[OrderEntry],
+    limit: usize,
+    wanted: &Wanted,
+    lengths: Option<&[usize]>,
+) -> TilePackets {
+    let comps = order_components(tile);
+    let iter = |skips| match entries {
+        [entry] => PacketIter::new(tile.rect, &comps, entry, wanted, skips, limit),
+        _ => None,
+    };
+    if let Some(lengths) = lengths
+        && let Some(PacketIter {
+            packets, skipped, ..
+        }) = iter(true)
+        && packets.len() + skipped.iter().sum::<usize>() <= lengths.len()
+    {
+        return TilePackets {
+            ids: packets,
+            skipped: Some(skipped),
+        };
+    }
+    let ids = iter(false).map_or_else(
+        || {
+            let mut ids = packet_order(tile.rect, &comps, entries, limit);
+            let last = ids.iter().rposition(|id| is_wanted(wanted, id));
+            ids.truncate(last.map_or(0, |last| last + 1));
+            ids
+        },
+        |iter| iter.packets,
+    );
+    TilePackets { ids, skipped: None }
+}
+
+fn read_tile_spans(
+    cs: &Codestream,
+    data: &[u8],
+    tile_index: u32,
+    mut spans: Option<&mut Vec<(PacketSpan, Lengths)>>,
+    need: Option<Need>,
+) -> Result<Tile> {
+    let mut again = false;
+    loop {
+        let spans = spans.as_deref_mut();
+        if let Some(tile) = read_packets(cs, data, tile_index, spans, need, again, None)? {
+            return Ok(tile);
+        }
+        again = true;
+    }
+}
+
+fn read_packets(
+    cs: &Codestream,
+    data: &[u8],
+    tile_index: u32,
+    mut spans: Option<&mut Vec<(PacketSpan, Lengths)>>,
+    need: Option<Need>,
+    again: bool,
+    plan: Option<TilePlan>,
+) -> Result<Option<Tile>> {
+    let parts: Vec<_> = cs.parts(tile_index).collect();
+    let (mut tile, planned) = match plan {
+        Some(p) => (p.tile, Some((p.wanted, p.lengths, p.packets))),
+        None => {
+            // a packet takes a byte at least, so a file has data for no more precincts than bytes
+            let most_packets = match need {
+                Some(_) => data.len(),
+                None => usize::MAX,
+            };
+            (tile_shell(cs, tile_index, &parts, most_packets)?, None)
+        }
+    };
+
+    // A tile in parts that a decode reads where it lies is read a part at a time, each
+    // holding whole packets, rather than joined in a copy as large as the tile; a packet
+    // that runs past the end of its part has the tile read again joined.
+    let apart = !again
+        && need.is_some()
+        && spans.is_none()
+        && parts.len() > 1
+        && cs.ppm.is_empty()
+        && parts.iter().all(|p| p.ppt.is_empty());
+    let body: std::borrow::Cow<[u8]> = match parts.as_slice() {
+        [p] => data[p.data.clone()].into(),
+        _ if apart => std::borrow::Cow::Borrowed(&[]),
+        _ => {
+            // Joined a part at a time: a tile in parts is megabytes more often than not.
+            let mut all = Vec::with_capacity(parts.iter().map(|p| p.data.len()).sum());
+            for p in &parts {
+                all.extend_from_slice(&data[p.data.clone()]);
+            }
+            all.into()
+        }
+    };
+    let src = need.map(|_| parts.iter().map(|p| p.data.clone()).collect::<Vec<_>>());
+    let total = match apart {
+        true => parts.iter().map(|p| p.data.len()).sum(),
+        false => body.len(),
+    };
+    // Where packets lie: each part of a tile read apart, from where it starts in the tile's
+    // packet data, with its place in the file; otherwise the one body.
+    let pieces: Vec<Piece> = match apart {
+        true => parts
+            .iter()
+            .scan(0, |base, p| {
+                let at = *base;
+                *base += p.data.len();
+                Some((at, &data[p.data.clone()], Some(p.data.clone())))
+            })
+            .collect(),
+        false => vec![(0, &body[..], None)],
+    };
+    let part_ends: Vec<usize> = parts
+        .iter()
+        .scan(0, |end, p| {
+            *end += p.data.len();
+            Some(*end)
+        })
+        .collect();
+    let mut has_split_packet = false;
+    tile.bytes_total = total;
+
+    let mut headers: Option<Vec<u8>> = None;
+    let ppt: Vec<_> = parts.iter().flat_map(|p| p.ppt.iter()).collect();
+    if !ppt.is_empty() {
+        let mut sorted = ppt.clone();
+        sorted.sort_by_key(|(z, _)| *z);
+        headers = Some(
+            sorted
+                .iter()
+                .flat_map(|(_, r)| data[r.clone()].iter().copied())
+                .collect(),
+        );
+    } else if !cs.ppm.is_empty() {
+        headers = Some(ppm_headers(cs, data, tile_index)?);
+    }
+
+    let cod = tile_cod(cs, &parts);
+    let available = total + headers.as_ref().map_or(0, Vec::len);
+    let layers = cod.layers.min(available.min(u16::MAX as usize) as u16);
+    // A decode that needs every packet is told so by no list at all.
+    let lazy = need.is_some();
+    let mut entries = order_entries(cs, &tile, &parts, cod.layers)?;
+    let header_bytes = headers.as_ref().map_or(total, Vec::len);
+    let declared_packets = packet_count(&tile, &entries);
+    if declared_packets > header_bytes as u64 {
+        let error = Error::invalid(
+            "tile",
+            format!("tile {tile_index} has {header_bytes} bytes for {declared_packets} packets"),
+        );
+        if cs.strict {
+            return Err(error);
+        }
+        tile.warnings.push(error);
+    }
+    for entry in &mut entries {
+        entry.5 = entry.5.min(layers);
+    }
+    let (wanted, planned_lengths, planned_packets) = match planned {
+        Some((wanted, lengths, packets)) => (Some(wanted), Some(lengths), Some(packets)),
+        None => (need.and_then(|need| need(&tile)), None, None),
+    };
+    let skip = match &wanted {
+        _ if again || headers.is_some() => None,
+        Some(w) => planned_lengths
+            .or_else(|| plt_lengths(cs, data, &parts))
+            .map(|l| (l, w.clone())),
+        None if lazy && body.len() >= SPLIT && !tile.has_more_precincts_than_bytes() => {
+            let every = |tc: &TileComponent| {
+                let res = tc.resolutions.iter();
+                res.map(|r| vec![true; r.precinct_count() as usize])
+                    .collect()
+            };
+            let every = tile.components.iter().map(every).collect();
+            plt_lengths(cs, data, &parts).map(|l| (l, every))
+        }
+        None => None,
+    };
+    // A packet takes a byte at least: of the tile's data, of headers packed apart, or of a
+    // length in a PLT.
+    let packets = match (&wanted, planned_packets) {
+        (_, Some(packets)) => packets,
+        (Some(wanted), None) => {
+            let lengths = skip.as_ref().map(|(l, _)| &l[..]);
+            wanted_packets(&tile, &entries, data.len(), wanted, lengths)
+        }
+        (None, None) => TilePackets {
+            ids: packet_order(tile.rect, &order_components(&tile), &entries, data.len()),
+            skipped: None,
+        },
+    };
+
+    let sop = cod.sop();
+    let eph = cod.eph();
+    let mut pos = 0usize;
+    let mut hpos = 0usize;
+    let mut segs = Vec::new();
+    let mut behind = source::Behind::default();
+    let mut requested = source::Requested::default();
+    let built = BuiltBlocks::new(match lazy {
+        true => available,
+        false => usize::MAX,
+    });
+    let split = match (&skip, &spans) {
+        (Some((lens, need)), None) if !apart && body.len() >= SPLIT => {
+            let marks = (sop, eph);
+            by_precinct(
+                tile.clone(),
+                &packets,
+                lens,
+                need,
+                &body,
+                src.as_deref(),
+                marks,
+            )
+        }
+        _ => None,
+    };
+    let rest = if let Some(t) = split {
+        tile = t;
+        pos = tile.bytes_used;
+        0
+    } else {
+        packets.ids.len()
+    };
+    let mut piece = 0;
+    // A tile of many packets in a picture of fewer tiles than threads, which leaves threads
+    // idle while it is read, has its precincts' tables built ahead of the walk through its
+    // headers, on a thread of their own.
+    let threads = rayon::current_num_threads();
+    let helped = rest >= AHEAD_FROM
+        && threads > 1
+        && cs.siz.tile_count() < threads as u64
+        && !tile.has_more_precincts_than_bytes();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut ahead = helped.then(|| Ahead {
+        rx,
+        held: Default::default(),
+        k: 0,
+    });
+    let (walked, over) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let build = || {
+        let res: Vec<&[Resolution]> = tile.components.iter().map(|c| &c.resolutions[..]).collect();
+        let res: Vec<Vec<Resolution>> = res.iter().map(|r| r.to_vec()).collect();
+        let styles: Vec<BlockStyle> = tile
+            .components
+            .iter()
+            .map(|c| c.coding.block_style)
+            .collect();
+        (res, styles)
+    };
+    let (res, styles) = match helped {
+        true => build(),
+        false => Default::default(),
+    };
+    let mut walk = || -> Result<bool> {
+        let mut next = 0;
+        for (index, id) in packets.ids.iter().copied().enumerate().take(rest) {
+            if let Some(a) = ahead.as_mut() {
+                a.k = index;
+                walked.store(index, Ordering::Relaxed);
+            }
+            let skipped = packets.skipped_before(index);
+            if let Some((lens, _)) = &skip {
+                pos += bytes_of(lens, next, skipped);
+            }
+            tile.packets += skipped;
+            let k = next + skipped;
+            next = k + 1;
+            if pos >= total {
+                break;
+            }
+            let start = pos;
+            while piece + 1 < pieces.len() && pos >= pieces[piece].0 + pieces[piece].1.len() {
+                piece += 1;
+                behind = source::Behind::default();
+                requested = source::Requested::default();
+            }
+            let (base, body, ref file) = pieces[piece];
+            let src = match file {
+                Some(f) => Some(std::slice::from_ref(f)),
+                None => src.as_deref(),
+            };
+            let mut at = pos - base;
+            if skip.is_none() {
+                requested.reach(body, at);
+            }
+            if let Some((lens, need)) = &skip {
+                let wanted = need[id.c as usize]
+                    .get(id.r as usize)
+                    .and_then(|r| r.get(id.p as usize));
+                if let (Some(&len), Some(false)) = (lens.get(k), wanted) {
+                    pos += len;
+                    tile.packets += 1;
+                    if pos >= total {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let unwanted = wanted.as_ref().is_some_and(|w| {
+                w[id.c as usize]
+                    .get(id.r as usize)
+                    .and_then(|r| r.get(id.p as usize))
+                    == Some(&false)
+            });
+            if sop && body.get(at..at + 2) == Some(&[0xFF, 0x91]) {
+                at += 6;
+            }
+            let packet = (|| match &headers {
+                Some(h) => {
+                    let mut bits = BitReader::new(h, hpos);
+                    read_header(&mut tile, &id, &mut bits, &mut segs, &built, ahead.as_mut())?;
+                    hpos = bits.align()?;
+                    if eph && h.get(hpos..hpos + 2) == Some(&[0xFF, markers::EPH as u8]) {
+                        hpos += 2;
+                    }
+                    read_body(&mut tile, &id, &segs, body, src, (at, unwanted))
+                }
+                None => {
+                    let mut bits = BitReader::new(body, at);
+                    read_header(&mut tile, &id, &mut bits, &mut segs, &built, ahead.as_mut())?;
+                    at = bits.align()?;
+                    if eph && body.get(at..at + 2) == Some(&[0xFF, markers::EPH as u8]) {
+                        at += 2;
+                    }
+                    read_body(&mut tile, &id, &segs, body, src, (at, unwanted))
+                }
+            })();
+            let used = match packet {
+                Ok(p) => p,
+                Err(_) if apart || skip.is_some() => return Ok(true),
+                Err(e) if cs.strict || matches!(e, Error::Memory { .. }) => return Err(e),
+                Err(e) => {
+                    tile.warnings.push(e);
+                    break;
+                }
+            };
+            at += used;
+            if apart && at > body.len() {
+                return Ok(true);
+            }
+            pos = base + at;
+            let part = part_ends.partition_point(|&end| end <= start);
+            if !has_split_packet && part_ends.get(part).is_some_and(|&end| end < pos) {
+                has_split_packet = true;
+                let error = Error::invalid("packet", "runs past the end of its tile-part");
+                if cs.strict {
+                    return Err(error);
+                }
+                tile.warnings.push(error);
+            }
+            if skip
+                .as_ref()
+                .is_some_and(|(l, _)| l.get(k) != Some(&(pos - start)))
+            {
+                return Ok(true);
+            }
+            if unwanted
+                && id.layer + 1 >= layers
+                && let Some((p, _)) =
+                    tile.components[id.c as usize].precinct_mut(id.r as usize, id.p)
+            {
+                p.bands = Carved::default();
+            }
+            if let Some(spans) = spans.as_deref_mut() {
+                spans.push((
+                    PacketSpan {
+                        layer: id.layer,
+                        resolution: id.r as u32,
+                        component: id.c as usize,
+                        precinct: id.p,
+                        end: pos,
+                    },
+                    lengths(&segs),
+                ));
+            }
+            tile.packets += 1;
+            behind.reach(body, pos - base);
+            if pos >= total {
+                break;
+            }
+        }
+        Ok(false)
+    };
+    let is_misread = match helped {
+        false => walk()?,
+        true => std::thread::scope(|sc| {
+            let (packets, wanted, at, over) = (&packets.ids, wanted.as_ref(), &walked, &over);
+            sc.spawn(move || build_ahead(packets, &res, &styles, wanted, at, over, tx));
+            let is_misread = walk();
+            over.store(true, Ordering::Relaxed);
+            is_misread
+        })?,
+    };
+    if is_misread {
+        return Ok(None);
+    }
+    tile.bytes_used = pos;
+    // A tile read in full has the tables of every precinct, for those who go through them
+    // all. A decode asks for code-blocks with data, and its tile has tables only where a
+    // packet brought some: a few bytes declaring a vast grid then cost a few bytes' worth.
+    if !lazy {
+        reserve_precincts(&tile)?;
+        for tc in &mut tile.components {
+            for r in 0..tc.precincts.len() {
+                for p in 0..tc.precincts[r].len() {
+                    tc.build(r, p);
+                }
+            }
+        }
+    }
+    Ok(Some(tile))
+}
+
+const SPLIT: usize = 1 << 20;
+
+fn by_precinct(
+    mut tile: Tile,
+    packets: &TilePackets,
+    lens: &[usize],
+    need: &[Vec<Vec<bool>>],
+    body: &[u8],
+    src: Option<&[Range<usize>]>,
+    (sop, eph): (bool, bool),
+) -> Option<Tile> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    let mut at = 0usize;
+    for packet in packets.placed(lens) {
+        let (id, Some(len)) = (packet.id, packet.len) else {
+            break;
+        };
+        at = packet.at;
+        let (r, p) = (id.r as usize, id.p as usize);
+        match need[id.c as usize].get(r).and_then(|v| v.get(p)) {
+            Some(false) => {}
+            Some(true) => groups
+                .entry((id.c as usize, r, p))
+                .or_default()
+                .push((id.layer, at, len)),
+            None => return None,
+        }
+        at += len;
+        tile.packets += packet.skipped + 1;
+        if at >= body.len() {
+            break;
+        }
+    }
+    tile.bytes_used = at;
+    let styles: Vec<(BlockStyle, u32)> = tile
+        .components
+        .iter()
+        .map(|tc| (tc.coding.block_style, tc.coding.bypass_start()))
+        .collect();
+    let built = BuiltBlocks::new(body.len());
+    let mut slots = Vec::with_capacity(groups.len());
+    for (c, tc) in tile.components.iter_mut().enumerate() {
+        let TileComponent {
+            resolutions,
+            precincts,
+            ..
+        } = tc;
+        for (r, row) in precincts.iter_mut().enumerate() {
+            for (p, prec) in row.iter_mut().enumerate() {
+                if let Some(g) = groups.remove(&(c, r, p)) {
+                    slots.push((prec, (&resolutions[r], p as u32), styles[c], g));
+                }
+            }
+        }
+    }
+    let read = |prec: &mut Precinct,
+                at: (&Resolution, u32),
+                style: (BlockStyle, u32),
+                (layer, start, len): (u16, usize, usize),
+                segs: &mut Vec<Seg>| {
+        let mut pos = start;
+        if sop && body.get(pos..pos + 2) == Some(&[0xFF, 0x91]) {
+            pos += 6;
+        }
+        let mut bits = BitReader::new(body, pos);
+        precinct_header(prec, at, style, layer, &mut bits, segs, &built, None)?;
+        pos = bits.align()?;
+        if eph && body.get(pos..pos + 2) == Some(&[0xFF, markers::EPH as u8]) {
+            pos += 2;
+        }
+        let used = precinct_body(prec, segs, body, src, (pos, false))?;
+        source::release(body, std::iter::once(start..start + len));
+        Ok::<_, Error>(pos + used == start + len)
+    };
+    // In the order of the file, so that a mapped one lets go of each stretch of it as the
+    // packets there have been read, where the code-blocks only note where their bytes are.
+    slots.sort_by_key(|(_, _, _, g)| g.first().map(|&(_, start, _)| start));
+    let packets = || slots.iter().flat_map(|(_, _, _, g)| g.iter());
+    source::retain(body, packets().map(|&(_, start, len)| start..start + len));
+    type Packets = Vec<(u16, usize, usize)>;
+    type Slot<'p> = (
+        &'p mut Precinct,
+        (&'p Resolution, u32),
+        (BlockStyle, u32),
+        Packets,
+    );
+    let whole = |(prec, at, style, g): &mut Slot| {
+        let mut segs = Vec::new();
+        g.iter()
+            .all(|&packet| read(prec, *at, *style, packet, &mut segs).unwrap_or(false))
+    };
+    // A tile read as a job of a pool stays on its thread; see `sched`.
+    let ok = groups.is_empty()
+        && match crate::sched::inside() {
+            true => slots.iter_mut().all(whole),
+            false => slots.par_iter_mut().all(whole),
+        };
+    ok.then_some(tile)
+}
+
+fn ppm_headers(cs: &Codestream, data: &[u8], tile_index: u32) -> Result<Vec<u8>> {
+    let mut sorted = cs.ppm.clone();
+    sorted.sort_by_key(|(z, _)| *z);
+    let all: Vec<u8> = sorted
+        .iter()
+        .flat_map(|(_, r)| data[r.clone()].iter().copied())
+        .collect();
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    for part in &cs.tile_parts {
+        let n = all.get(pos..pos + 4).ok_or(Error::Truncated {
+            what: "PPM",
+            offset: pos,
+        })?;
+        let n = u32::from_be_bytes([n[0], n[1], n[2], n[3]]) as usize;
+        pos += 4;
+        let chunk = all.get(pos..pos + n).ok_or(Error::Truncated {
+            what: "PPM",
+            offset: pos,
+        })?;
+        if part.tile as u32 == tile_index {
+            out.extend_from_slice(chunk);
+        }
+        pos += n;
+    }
+    Ok(out)
+}
+
+pub type Lengths = Vec<(usize, usize, Vec<(usize, u32, usize)>)>;
+
+#[derive(Debug, Clone, Copy)]
+struct Seg {
+    band: usize,
+    block: usize,
+    index: usize,
+    passes: u32,
+    len: usize,
+}
+
+fn lengths(segs: &[Seg]) -> Lengths {
+    let mut out: Lengths = Vec::new();
+    for s in segs {
+        match out.last_mut() {
+            Some((b, k, v)) if (*b, *k) == (s.band, s.block) => v.push((s.index, s.passes, s.len)),
+            _ => out.push((s.band, s.block, vec![(s.index, s.passes, s.len)])),
+        }
+    }
+    out
+}
+
+fn read_header(
+    tile: &mut Tile,
+    id: &PacketId,
+    bits: &mut BitReader,
+    out: &mut Vec<Seg>,
+    built: &BuiltBlocks,
+    ahead: Option<&mut Ahead>,
+) -> Result<()> {
+    out.clear();
+    let component = &mut tile.components[id.c as usize];
+    let style = (
+        component.coding.block_style,
+        component.coding.bypass_start(),
+    );
+    match component.precinct_mut(id.r as usize, id.p) {
+        Some((prec, res)) => {
+            precinct_header(prec, (res, id.p), style, id.layer, bits, out, built, ahead)
+        }
+        None => Ok(()),
+    }
+}
+
+struct BuiltBlocks {
+    count: AtomicU64,
+    most: u64,
+}
+
+impl BuiltBlocks {
+    fn new(tile_bytes: usize) -> BuiltBlocks {
+        const FEW_BLOCKS: u64 = 4096;
+        BuiltBlocks {
+            count: AtomicU64::new(0),
+            most: (tile_bytes as u64).saturating_add(FEW_BLOCKS),
+        }
+    }
+}
+
+fn open(
+    prec: &mut Precinct,
+    (res, p): (&Resolution, u32),
+    style: BlockStyle,
+    built: &BuiltBlocks,
+    ahead: Option<&mut Ahead>,
+) -> Result<()> {
+    if !prec.bands.is_empty() {
+        return Ok(());
+    }
+    let blocks = precinct_blocks(res, p);
+    if built.count.load(Ordering::Relaxed) + blocks > built.most {
+        *prec = sparse_precinct(res, p);
+        return Ok(());
+    }
+    let before = built.count.fetch_add(blocks, Ordering::Relaxed);
+    // Asked each time the count doubles, not for every precinct. A block with its tag tree
+    // leaves takes about twice its own size.
+    if (before + blocks).leading_zeros() < before.leading_zeros() {
+        let each = 2 * size_of::<CodeBlock>() as u64 + 48;
+        crate::reserve_later((before + blocks).saturating_mul(each))?;
+    }
+    *prec = match ahead.and_then(Ahead::take) {
+        Some(built) => built,
+        None => build_precinct(res, p, style),
+    };
+    Ok(())
+}
+
+const AHEAD_FROM: usize = 2048;
+
+const AHEAD: usize = 512;
+const AHEAD_BLOCKS: u64 = 64;
+
+struct Ahead {
+    rx: std::sync::mpsc::Receiver<Vec<(usize, Precinct)>>,
+    held: std::collections::VecDeque<(usize, Precinct)>,
+    k: usize,
+}
+
+impl Ahead {
+    fn take(&mut self) -> Option<Precinct> {
+        loop {
+            while let Some(&(k, _)) = self.held.front() {
+                if k > self.k {
+                    return None;
+                }
+                let (k, p) = self.held.pop_front().expect("a front");
+                if k == self.k {
+                    return Some(p);
+                }
+            }
+            self.held.extend(self.rx.try_recv().ok()?);
+        }
+    }
+}
+
+fn build_ahead(
+    packets: &[PacketId],
+    res: &[Vec<Resolution>],
+    styles: &[BlockStyle],
+    wanted: Option<&Vec<Vec<Vec<bool>>>>,
+    at: &AtomicUsize,
+    over: &AtomicBool,
+    tx: std::sync::mpsc::Sender<Vec<(usize, Precinct)>>,
+) {
+    let mut seen: Vec<Vec<Vec<bool>>> = res
+        .iter()
+        .map(|r| {
+            r.iter()
+                .map(|r| vec![false; r.precinct_count() as usize])
+                .collect()
+        })
+        .collect();
+    let mut chunk = Vec::new();
+    'packets: for (k, id) in packets.iter().enumerate() {
+        let (c, r, p) = (id.c as usize, id.r as usize, id.p as usize);
+        let Some(s) = seen
+            .get_mut(c)
+            .and_then(|v| v.get_mut(r))
+            .and_then(|v| v.get_mut(p))
+        else {
+            continue;
+        };
+        let unwanted = wanted.is_some_and(|w| w[c].get(r).and_then(|v| v.get(p)) == Some(&false));
+        if std::mem::replace(s, true) || unwanted {
+            continue;
+        }
+        loop {
+            if over.load(Ordering::Relaxed) {
+                return;
+            }
+            let walk = at.load(Ordering::Relaxed);
+            if k <= walk {
+                continue 'packets;
+            }
+            if k < walk + AHEAD {
+                break;
+            }
+            if !chunk.is_empty() && tx.send(std::mem::take(&mut chunk)).is_err() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+        if precinct_blocks(&res[c][r], p as u32) > AHEAD_BLOCKS {
+            continue;
+        }
+        chunk.push((k, build_precinct(&res[c][r], p as u32, styles[c])));
+        if chunk.len() == 16 && tx.send(std::mem::take(&mut chunk)).is_err() {
+            return;
+        }
+    }
+    let _ = tx.send(chunk);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn precinct_header(
+    prec: &mut Precinct,
+    at: (&Resolution, u32),
+    (style, first): (BlockStyle, u32),
+    layer: u16,
+    bits: &mut BitReader,
+    out: &mut Vec<Seg>,
+    built: &BuiltBlocks,
+    ahead: Option<&mut Ahead>,
+) -> Result<()> {
+    out.clear();
+    if !bits.bit()? {
+        return Ok(());
+    }
+    open(prec, at, style, built, ahead)?;
+    for (bi, band) in prec.bands.iter_mut().enumerate() {
+        if band.trees.as_sparse().is_some() {
+            let (res, p) = at;
+            let grid = BlockGrid::new(res, p, &res.bands[bi]).expect("a band with blocks");
+            sparse_band_header(band, bi, &grid, (style, first), layer, bits, out)?;
+            continue;
+        }
+        let (mut x, mut y) = (0, 0);
+        for k in 0..band.blocks.len() {
+            let at = (x, y);
+            x += 1;
+            if x == band.blocks_wide {
+                (x, y) = (0, y + 1);
+            }
+            let (x, y) = at;
+            let included = if band.blocks[k].included {
+                bits.bit()?
+            } else {
+                band.trees.decode(0, bits, x, y, layer as u32 + 1)?
+            };
+            if !included {
+                continue;
+            }
+            if !band.blocks[k].included {
+                if !band.trees.decode(1, bits, x, y, 64)? {
+                    return Err(too_many_zero_planes());
+                }
+                band.blocks[k].zero_bitplanes = band.trees.value(1, x, y);
+                band.blocks[k].included = true;
+            }
+            read_block_passes(&mut band.blocks[k], (bi, k), (style, first), bits, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn sparse_band_header(
+    band: &mut PrecinctBand,
+    bi: usize,
+    grid: &BlockGrid,
+    (style, first): (BlockStyle, u32),
+    layer: u16,
+    bits: &mut BitReader,
+    out: &mut Vec<Seg>,
+) -> Result<()> {
+    let mut y = 0;
+    while y < grid.high {
+        let mut next_row = grid.high;
+        let mut x = 0;
+        while x < grid.wide {
+            let k = y * grid.wide + x;
+            let tree = band.trees.as_sparse_mut().expect("a sparse precinct");
+            let at = if let Some(&at) = tree.places.get(&k) {
+                bits.bit()?.then_some(at)
+            } else if let Leaf::CellAbove(level) = tree.decode(0, bits, (x, y), layer as u32 + 1)? {
+                next_row = next_row.min(((y >> level) + 1) << level);
+                x = ((x >> level) + 1) << level;
+                continue;
+            } else {
+                let Leaf::Value(zero_bitplanes) = tree.decode(1, bits, (x, y), 64)? else {
+                    return Err(too_many_zero_planes());
+                };
+                let block = CodeBlock {
+                    rect: grid.rect(x, y),
+                    ht: fixed_block_coder(style),
+                    zero_bitplanes,
+                    included: true,
+                    ..CodeBlock::default()
+                };
+                Some(band.include(k, block))
+            };
+            next_row = y + 1;
+            x += 1;
+            if let Some(at) = at {
+                read_block_passes(&mut band.blocks[at], (bi, at), (style, first), bits, out)?;
+            }
+        }
+        y = next_row;
+    }
+    Ok(())
+}
+
+fn too_many_zero_planes() -> Error {
+    Error::invalid("packet header", "zero bit-plane count runs past 64")
+}
+
+#[inline(always)]
+fn read_block_passes(
+    block: &mut CodeBlock,
+    (band, k): (usize, usize),
+    (style, first): (BlockStyle, u32),
+    bits: &mut BitReader,
+    out: &mut Vec<Seg>,
+) -> Result<()> {
+    let new_passes = read_passes(bits)?;
+    while bits.bit()? {
+        block.lblock += 1;
+        if block.lblock > 32 {
+            return Err(Error::invalid("packet header", "Lblock exceeds 32"));
+        }
+    }
+    let ht = match block.ht {
+        Some(ht) => ht,
+        None => block.lblock > 3 && !bits.clone().bit()?,
+    };
+    let width = |n: u32| block.lblock + (31 - n.leading_zeros());
+    let from = out.len();
+    let mut seg = |index: usize, passes: u32, len: usize| {
+        out.push(Seg {
+            band,
+            block: k,
+            index,
+            passes,
+            len,
+        })
+    };
+    let mut remaining = new_passes;
+    let mut passes = block.passes;
+    if ht && !block.coded {
+        let last = passes + remaining - 1;
+        let cleanup = last - last % 3;
+        let n = if cleanup < passes || bits.clone().bits(width(remaining)).is_ok_and(|v| v == 0) {
+            remaining
+        } else {
+            cleanup + 1 - passes
+        };
+        let len = bits.bits(width(n))? as usize;
+        passes += n;
+        remaining -= n;
+        seg(2 * ((passes - 1) as usize / 3), n, len);
+    }
+    while remaining > 0 {
+        if ht {
+            let k = passes % 3;
+            let n = remaining.min(if k == 0 { 1 } else { 3 - k });
+            let len = bits.bits(width(n))? as usize;
+            seg(2 * (passes as usize / 3) + usize::from(k != 0), n, len);
+            passes += n;
+            remaining -= n;
+            continue;
+        }
+        let seg_index = segment_index_from(style, first, passes);
+        let start_of_seg = segment_start(style, first, seg_index);
+        let cap = segment_capacity(style, first, seg_index);
+        let room = cap.saturating_sub(passes - start_of_seg);
+        let n = remaining.min(room.max(1));
+        let len = bits.bits(width(n))? as usize;
+        seg(seg_index, n, len);
+        passes += n;
+        remaining -= n;
+    }
+    block.passes = passes;
+    if out[from..].iter().any(|s| s.len > 0) {
+        block.ht.get_or_insert(ht);
+        block.coded = true;
+    }
+    Ok(())
+}
+
+fn segment_start(style: BlockStyle, first: u32, index: usize) -> u32 {
+    if style.terminate_all() {
+        index as u32
+    } else if style.bypass() {
+        if index == 0 {
+            0
+        } else {
+            first + 3 * ((index as u32 - 1) / 2) + if index.is_multiple_of(2) { 2 } else { 0 }
+        }
+    } else {
+        0
+    }
+}
+
+pub(crate) fn segment_index_from(style: BlockStyle, first: u32, passes: u32) -> usize {
+    if style.terminate_all() {
+        passes as usize
+    } else if style.bypass() {
+        if passes < first {
+            0
+        } else {
+            let k = passes - first;
+            1 + 2 * (k / 3) as usize + usize::from(k % 3 == 2)
+        }
+    } else {
+        0
+    }
+}
+
+fn locate(
+    parts: &[Range<usize>],
+    seg: usize,
+    passes: u32,
+    mut at: Range<usize>,
+    out: &mut Few<Span, 1>,
+) {
+    let seg = seg as u16;
+    // The passes go with the first run; a piece with no bytes still brings them.
+    let mut passes = Some(passes as u16);
+    let mut put = |r: Range<usize>| {
+        let len = r.len().min(u32::MAX as usize) as u32;
+        let passes = passes.take().unwrap_or(0);
+        // A run that carries on where the last one of the segment ended is one with it.
+        let joined = out.last_mut().and_then(|s| {
+            let on = s.seg == seg && s.range().end == r.start;
+            let sums = s.len.checked_add(len).zip(s.passes.checked_add(passes));
+            sums.filter(|_| on).map(|sums| (s.len, s.passes) = sums)
+        });
+        if joined.is_none() {
+            out.push(Span {
+                at: r.start,
+                len,
+                seg,
+                passes,
+            });
+        }
+    };
+    let mut base = 0;
+    let mut any = false;
+    for p in parts {
+        let len = p.len();
+        if at.start < base + len && !at.is_empty() {
+            let end = at.end.min(base + len);
+            put(p.start + at.start - base..p.start + end - base);
+            at.start = end;
+            any = true;
+        }
+        base += len;
+    }
+    if !any {
+        put(0..0);
+    }
+}
+
+fn read_body(
+    tile: &mut Tile,
+    id: &PacketId,
+    segs: &[Seg],
+    body: &[u8],
+    src: Option<&[Range<usize>]>,
+    (pos, skip): (usize, bool),
+) -> Result<usize> {
+    match tile.components[id.c as usize].precinct_mut(id.r as usize, id.p) {
+        Some((prec, _)) => precinct_body(prec, segs, body, src, (pos, skip)),
+        None => Ok(0),
+    }
+}
+
+fn precinct_body(
+    prec: &mut Precinct,
+    segs: &[Seg],
+    body: &[u8],
+    src: Option<&[Range<usize>]>,
+    (pos, skip): (usize, bool),
+) -> Result<usize> {
+    let mut used = 0usize;
+    for s in segs {
+        let (seg_index, n, len) = (s.index, s.passes, s.len);
+        let start = (pos + used).min(body.len());
+        let chunk = &body[start..(pos + used + len).min(body.len())];
+        if skip && chunk.len() == len {
+            used += len;
+            continue;
+        }
+        let block = &mut prec.bands[s.band].blocks[s.block];
+        match src {
+            Some(parts) => {
+                let at = start..start + chunk.len();
+                locate(parts, seg_index, n, at, &mut block.spans)
+            }
+            None => {
+                block.segments.grow(seg_index + 1);
+                let seg = &mut block.segments[seg_index];
+                seg.passes += n;
+                seg.data.extend_from_slice(chunk);
+            }
+        }
+        if chunk.len() < len {
+            return Err(Error::Truncated {
+                what: "packet body",
+                offset: start + chunk.len(),
+            });
+        }
+        used += len;
+    }
+    Ok(used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::{self, Options};
+
+    #[test]
+    fn a_limited_packet_order_is_the_start_of_the_whole_one() {
+        let rect = Rect {
+            x0: 5,
+            y0: 130,
+            x1: 700,
+            y1: 611,
+        };
+        let levels = geom::decomposition(3, &[], &[], &[]);
+        let grids: Vec<(u32, u32, Vec<Resolution>)> = [(1, 1, 5), (2, 1, 4), (3, 2, 6)]
+            .map(|(dx, dy, exponent)| {
+                let shape = geom::CodingShape {
+                    anchor: (0, 0),
+                    levels: &levels,
+                    precincts: &[(exponent, exponent), (exponent, 3), (4, exponent), (6, 5)],
+                    xcb: 4,
+                    ycb: 4,
+                };
+                let area = geom::tile_component_rect(rect, dx as u8, dy as u8);
+                (dx, dy, geom::shaped_resolutions(area, &shape))
+            })
+            .into();
+        let comps: Vec<OrderComponent> = grids
+            .iter()
+            .map(|(dx, dy, resolutions)| OrderComponent {
+                resolutions,
+                dx: *dx,
+                dy: *dy,
+            })
+            .collect();
+        for progression in [
+            Progression::Lrcp,
+            Progression::Rlcp,
+            Progression::Rpcl,
+            Progression::Pcrl,
+            Progression::Cprl,
+        ] {
+            let changes = [
+                (progression, 0, 2, 0, 3, 2),
+                (Progression::Rpcl, 0, 4, 1, 3, 3),
+                (progression, 0, 4, 0, 3, 3),
+            ];
+            for entries in [&changes[2..], &changes[..]] {
+                let whole = packet_order(rect, &comps, entries, usize::MAX);
+                assert!(whole.len() > 1000);
+                for limit in [1, 7, 100, 999] {
+                    let first = packet_order(rect, &comps, entries, limit);
+                    assert!(first == whole[..limit], "{progression:?} up to {limit}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tables_built_ahead_decode_as_built_in_turn() {
+        let (w, h) = (512u32, 384u32);
+        let image = crate::decode::Image {
+            components: vec![crate::decode::Component {
+                width: w,
+                height: h,
+                precision: 8,
+                signed: false,
+                data: (0..w * h)
+                    .map(|i| ((i % w) ^ (i / w * 7) ^ (i >> 5)) as i32 & 255)
+                    .collect(),
+            }],
+        };
+        let opts = Options {
+            precincts: vec![(4, 4)],
+            layers: vec![
+                encode::Layer::Fraction(0.2),
+                encode::Layer::Fraction(0.5),
+                encode::Layer::All,
+            ],
+            ..Options::default()
+        };
+        let file = encode::encode(&image, &opts).unwrap();
+        let doc = crate::Document::parse(&file).unwrap();
+        let tile = read_tile(&doc.codestream, &file, 0).unwrap();
+        assert!(tile.packets >= AHEAD_FROM, "{} packets", tile.packets);
+        let one = crate::with_threads(crate::Threads::Serial, || doc.decode(&file).unwrap());
+        let four = crate::with_threads(crate::Threads::Count(4), || doc.decode(&file).unwrap());
+        assert!(one == four);
+    }
+
+    #[test]
+    fn a_tile_without_packet_lengths_is_read_up_to_the_last_needed_packet() {
+        let image = crate::decode::Image {
+            components: vec![crate::decode::Component {
+                width: 256,
+                height: 256,
+                precision: 8,
+                signed: false,
+                data: (0..256 * 256).map(|i| i * 7 % 251).collect(),
+            }],
+        };
+        let file = encode::encode(&image, &Options::default()).unwrap();
+        let cs = crate::Document::parse(&file).unwrap().codestream;
+        let mut spans = Vec::new();
+        read_tile_spans(&cs, &file, 0, Some(&mut spans), None).unwrap();
+        let needed_end = spans.iter().rfind(|(span, _)| span.resolution <= 1);
+        let needed_end = needed_end.unwrap().0.end;
+        let need = |tile: &Tile| {
+            let component = &tile.components[0];
+            let rows = component.resolutions.iter().enumerate();
+            let wanted = rows.map(|(r, res)| vec![r <= 1; res.precinct_count() as usize]);
+            Some(vec![wanted.collect()])
+        };
+        let tile = read_tile_lazy(&cs, &file, 0, 0, &need).unwrap();
+        assert_eq!(tile.bytes_used, needed_end);
+        assert!(tile.bytes_used < tile.bytes_total);
+    }
+
+    #[test]
+    fn packets_by_layer_and_by_resolution_come_in_the_standard_order() {
+        let plane = |width: u32, height: u32| crate::decode::Component {
+            width,
+            height,
+            precision: 8,
+            signed: false,
+            data: (0..width * height).map(|i| (i * 7 % 251) as i32).collect(),
+        };
+        let image = crate::decode::Image {
+            components: vec![plane(200, 150), plane(100, 75), plane(100, 75)],
+        };
+        for progression in [Progression::Lrcp, Progression::Rlcp] {
+            let opts = Options {
+                progression,
+                subsampling: vec![(1, 1), (2, 2), (2, 2)],
+                precincts: vec![(5, 5)],
+                levels: 3,
+                layers: vec![encode::Layer::Fraction(0.3), encode::Layer::All],
+                ..Options::default()
+            };
+            let file = encode::encode(&image, &opts).unwrap();
+            let cs = Codestream::parse(&file).unwrap();
+            let tile = read_tile(&cs, &file, 0).unwrap();
+            let mut want = Vec::new();
+            for (c, tc) in tile.components.iter().enumerate() {
+                for res in &tc.resolutions {
+                    for p in 0..res.precinct_count() {
+                        want.extend((0..2).map(|layer| (layer, res.r, c, p)));
+                    }
+                }
+            }
+            want.sort_by_key(|&(layer, r, c, p)| match progression {
+                Progression::Lrcp => (layer as u32, r, c, p),
+                _ => (r, layer as u32, c, p),
+            });
+            let spans = packet_spans(&cs, &file, 0).unwrap();
+            let got: Vec<_> = spans
+                .iter()
+                .map(|s| (s.layer, s.resolution, s.component, s.precinct))
+                .collect();
+            assert!(want.len() > 100);
+            assert_eq!(got, want, "{progression:?}");
+        }
+    }
+
+    #[test]
+    fn an_ht_block_keeps_the_fewest_passes_that_reach_the_plane() {
+        // Segments as (passes, bytes), the block's bit-planes, the lowest plane that must be
+        // reached, and the passes left.
+        type Case = (&'static [(u32, usize)], u32, u32, u32);
+        let cases: [Case; 8] = [
+            // One set down to plane 7 and its refinement of plane 6: nothing is fine enough to go.
+            (&[(1, 9), (2, 4)], 8, 0, 3),
+            (&[(1, 9), (2, 4)], 8, 6, 3),
+            // The refinement goes once plane 7 will do.
+            (&[(1, 9), (2, 4)], 8, 7, 1),
+            (&[(1, 9), (2, 4)], 2, 1, 1),
+            (&[(1, 9), (2, 4)], 2, 0, 3),
+            // Two sets: the second goes where the first with its refinement reaches as far.
+            (&[(1, 9), (2, 4), (1, 9), (2, 4)], 5, 3, 3),
+            (&[(1, 9), (2, 4), (1, 9), (2, 4)], 5, 4, 1),
+            // A set of no bytes stands for skipped planes and cannot be the last one decoded.
+            (&[(1, 0), (2, 0), (1, 9), (2, 4)], 5, 4, 4),
+        ];
+        for (segments, coded, spare, want) in cases {
+            let mut cb = CodeBlock {
+                rect: Rect::default(),
+                included: true,
+                zero_bitplanes: 0,
+                lblock: 3,
+                passes: segments.iter().map(|s| s.0).sum(),
+                ht: Some(true),
+                coded: true,
+                segments: Few::default(),
+                spans: Few::default(),
+            };
+            for &(passes, bytes) in segments {
+                cb.segments.push(Segment {
+                    passes,
+                    data: vec![0; bytes],
+                });
+            }
+            cb.cut_ht(coded, spare);
+            assert_eq!(
+                cb.passes, want,
+                "{segments:?} of {coded} planes to plane {spare}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_code_block_stays_small() {
+        // A tile holds one of these for every code-block it has.
+        assert!(size_of::<CodeBlock>() <= 80, "{}", size_of::<CodeBlock>());
+        let mut few = Few::<u32, 1>::default();
+        for i in 0..5 {
+            few.push(i);
+            assert_eq!(few.to_vec(), (0..=i).collect::<Vec<_>>());
+        }
+        assert_eq!(few.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+    }
+
+    fn plt_to_plm(cs: &[u8]) -> Vec<u8> {
+        let parsed = Codestream::parse(cs).unwrap();
+        let p = &parsed.tile_parts[0];
+        let (_, r) = &p.plt[0];
+        let iplt = &cs[r.clone()];
+        let n = iplt.len() as u8;
+        let mut out = cs[..p.offset].to_vec();
+        out.extend([0xFF, 0x57, 0, 4 + n, 0, n]);
+        out.extend_from_slice(iplt);
+        let mut tp = cs[p.offset..r.start - 5].to_vec();
+        tp.extend_from_slice(&cs[r.end..]);
+        let psot = u32::from_be_bytes(tp[6..10].try_into().unwrap());
+        if psot != 0 {
+            let cut = (r.end - (r.start - 5)) as u32;
+            tp[6..10].copy_from_slice(&(psot - cut).to_be_bytes());
+        }
+        out.extend(tp);
+        out
+    }
+
+    #[test]
+    fn few_keeps_order_in_place_and_on_the_heap() {
+        for n in 0..6usize {
+            let mut few: Few<usize, 2> = Few::default();
+            (0..n).for_each(|i| few.push(i));
+            assert_eq!(*few, (0..n).collect::<Vec<_>>()[..], "{n} pushed");
+            few.grow(4);
+            let want: Vec<usize> = (0..n)
+                .chain(std::iter::repeat_n(0, 4usize.saturating_sub(n)))
+                .collect();
+            assert_eq!(*few, want[..], "{n} grown");
+            if let Some(last) = few.last_mut() {
+                *last = 9;
+            }
+            let got: Vec<usize> = few.into_iter().collect();
+            assert_eq!(got[..got.len() - 1], want[..want.len() - 1]);
+            assert_eq!(got[got.len() - 1], 9);
+        }
+    }
+
+    #[test]
+    fn plm_gives_the_packet_lengths_plt_gives() {
+        let v: Vec<i32> = (0..64 * 48).map(|i| (i * 37 + i / 5) % 256).collect();
+        let image = crate::api::image_from_samples(64, 48, 1, 8, false, true, &v).unwrap();
+        let opts = Options {
+            plt: true,
+            levels: 2,
+            ..Options::default()
+        };
+        let with_plt = encode::encode(&image, &opts).unwrap();
+        let with_plm = plt_to_plm(&with_plt);
+        let lengths = |data: &[u8]| {
+            let cs = Codestream::parse(data).unwrap();
+            let parts: Vec<&TilePart> = cs.tile_parts.iter().collect();
+            plt_lengths(&cs, data, &parts)
+        };
+        let plm = Codestream::parse(&with_plm).unwrap();
+        assert!(!plm.plm.is_empty() && plm.tile_parts[0].plt.is_empty());
+        assert!(lengths(&with_plt).is_some());
+        assert_eq!(lengths(&with_plm), lengths(&with_plt));
+        let decode = |d: &[u8]| crate::Document::parse(d).unwrap().decode(d).unwrap();
+        assert_eq!(decode(&with_plm), decode(&with_plt));
+    }
+}
