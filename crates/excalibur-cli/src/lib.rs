@@ -67,7 +67,7 @@ const DECODE: &str = "decode options:
   --deflate --bigtiff --strict --quiet --threads N --memory MiB
 an http:// or https:// input is read by byte ranges, in builds with the remote feature:
   --requests N          most requests at once (default 30)
-  --request-bytes N     longest byte range of one request (default 8388608)
+  --request-bytes N     longest byte range of one request (default 2097152)
   --merge-gap N         ranges up to N bytes apart are read as one (default 65536)
   --first-read N        bytes read to find the headers (default 262144)
   --headers-at-once N   most tile headers read ahead of the one in use (default 1000)

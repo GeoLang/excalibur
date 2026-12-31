@@ -32,7 +32,7 @@ impl Default for RemoteOptions {
     fn default() -> RemoteOptions {
         RemoteOptions {
             concurrent_requests: 30,
-            request_bytes: 8 << 20,
+            request_bytes: 2 << 20,
             merge_gap_bytes: 64 << 10,
             first_read_bytes: 256 << 10,
             headers_at_once: 1000,
