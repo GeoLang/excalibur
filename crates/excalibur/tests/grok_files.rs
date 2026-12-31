@@ -765,13 +765,11 @@ fn jpeg_of_flat_blocks(channels: u32, is_progressive: bool) -> Vec<u8> {
     dc_table.resize(17, 0);
     dc_table.extend(0..DC_CATEGORIES);
     file.extend(segment(0xC4, &dc_table));
-    if !is_progressive {
-        let mut end_of_block_table = vec![0x10, 1];
-        end_of_block_table.resize(18, 0);
-        file.extend(segment(0xC4, &end_of_block_table));
-    }
+    let mut end_of_block_table = vec![0x10, 1];
+    end_of_block_table.resize(18, 0);
+    file.extend(segment(0xC4, &end_of_block_table));
     let mut scan = vec![channels as u8];
-    scan.extend(ids.flat_map(|id| [id, 0]));
+    scan.extend(ids.clone().flat_map(|id| [id, 0]));
     scan.extend([0, if is_progressive { 0 } else { 63 }, 0]);
     file.extend(segment(0xDA, &scan));
     let mut bits = JpegBits::default();
@@ -792,6 +790,18 @@ fn jpeg_of_flat_blocks(channels: u32, is_progressive: bool) -> Vec<u8> {
     }
     bits.put(0x7F, 7);
     file.extend(bits.bytes);
+    if is_progressive {
+        // libjpeg and zune-jpeg smooth the blocks of progressive files without these scans
+        for id in ids {
+            file.extend(segment(0xDA, &[1, id, 0, 1, 63, 0]));
+            let mut bits = JpegBits::default();
+            for _ in 0..WIDTH.div_ceil(BLOCK) * HEIGHT.div_ceil(BLOCK) {
+                bits.put(0, 1);
+            }
+            bits.put(0x7F, 7);
+            file.extend(bits.bytes);
+        }
+    }
     file.extend([0xFF, 0xD9]);
     file
 }

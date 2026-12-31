@@ -19,7 +19,7 @@ miniz_oxide = "0.9"
 moxcms = { version = "0.9", features = ["any_to_any"] }
 rayon = "1.12"
 zune-core = "0.5.3"
-zune-jpeg = "=0.5.15"
+zune-jpeg = "0.5.19"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 http = { version = "1", optional = true }
