@@ -1140,3 +1140,23 @@ fn settings_reports_and_block_stats() {
     assert!(rows.iter().all(|r| r[8] > r[6] && r[9] > r[7]));
     assert!(rows.iter().map(|r| r[12]).sum::<usize>() > 1000);
 }
+
+#[test]
+fn movies_decode_to_numbered_frames() {
+    let s = Scratch::new();
+    let movie = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../excalibur/tests/fixtures/grok_three_frames.mj2"
+    );
+    ok(&["decode", movie, &s.path("all.ppm")]);
+    let frames = ["all_000.ppm", "all_001.ppm", "all_002.ppm"].map(|name| s.read(name));
+    assert_ne!(frames[0], frames[1]);
+    ok(&["decode", movie, &s.path("one.ppm"), "--frame", "1"]);
+    assert_eq!(s.read("one.ppm"), frames[1]);
+    fails(&["decode", movie, &s.path("none.ppm"), "--frame", "3"], 1);
+    assert!(ok(&["info", movie]).contains("3 frames, 0.100 s"));
+    let picture = s.write("p.pgm", b"P5\n2 2\n255\n1234");
+    let coded = s.path("p.j2k");
+    ok(&["encode", &picture, &coded]);
+    fails(&["decode", &coded, &s.path("p.png"), "--frame", "0"], 1);
+}

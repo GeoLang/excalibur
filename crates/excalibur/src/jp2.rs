@@ -609,6 +609,11 @@ fn read_boxes(r: &mut Reader, depth: u32, warnings: &mut Vec<Error>) -> Result<V
     Ok(out)
 }
 
+pub(crate) fn boxes_within(data: &[u8], span: &Range<usize>) -> Result<Vec<JBox>> {
+    let mut boxes = Reader::at(&data[span.clone()], span.start, "boxes");
+    read_boxes(&mut boxes, 1, &mut Vec::new())
+}
+
 pub(crate) fn parse_boxes(data: &[u8]) -> Result<Vec<JBox>> {
     read_boxes(&mut Reader::new(data, "boxes"), 0, &mut Vec::new())
 }
@@ -1231,6 +1236,30 @@ fn fragments(data: &[u8], ftbl: &JBox, urls: &[Arc<str>]) -> Result<Stream> {
     Ok(Stream::Fragments(parts))
 }
 
+#[derive(Clone)]
+pub(crate) struct FileType {
+    brand: [u8; 4],
+    minor_version: u32,
+    compatible: Vec<[u8; 4]>,
+}
+
+impl FileType {
+    pub(crate) fn parse(data: &[u8], b: &JBox) -> Result<FileType> {
+        let mut fields = Reader::new(&data[b.payload.clone()], "ftyp");
+        let brand = fourcc(&mut fields)?;
+        let minor_version = fields.u32()?;
+        let mut compatible = Vec::new();
+        while !fields.is_empty() {
+            compatible.push(fourcc(&mut fields)?);
+        }
+        Ok(FileType {
+            brand,
+            minor_version,
+            compatible,
+        })
+    }
+}
+
 impl Jp2 {
     pub fn gml(&self) -> Result<Vec<GmlDocument<'_>>> {
         let found = self.metadata.iter().find_map(|m| match m {
@@ -1250,12 +1279,12 @@ impl Jp2 {
             .get(1)
             .filter(|b| &b.kind == b"ftyp")
             .ok_or_else(|| Error::invalid("JP2 file", "ftyp box is not second"))?;
-        let mut fr = Reader::new(&data[ftyp.payload.clone()], "ftyp");
-        let brand = fourcc(&mut fr)?;
-        let minor_version = fr.u32()?;
-        let mut compatible = Vec::new();
-        while !fr.is_empty() {
-            compatible.push(fourcc(&mut fr)?);
+        let file_type = FileType::parse(data, ftyp)?;
+        if matches!(&file_type.brand, b"mjp2" | b"mj2s") {
+            return Err(Error::Unsupported {
+                what: "JP2 file",
+                detail: "a Motion JPEG 2000 file has many pictures, mj2::Movie reads them".into(),
+            });
         }
 
         let jp2h = only(&boxes, b"jp2h")?;
@@ -1268,6 +1297,21 @@ impl Jp2 {
                 "jp2h box follows the codestream",
             ));
         }
+        Self::from_boxes(data, boxes, file_type, warnings)
+    }
+
+    pub(crate) fn from_boxes(
+        data: &[u8],
+        boxes: Vec<JBox>,
+        file_type: FileType,
+        mut warnings: Vec<Error>,
+    ) -> Result<Jp2> {
+        let FileType {
+            brand,
+            minor_version,
+            compatible,
+        } = file_type;
+        let jp2h = only(&boxes, b"jp2h")?;
         // T.801 lets the codestream header boxes of a JPX file have the only ihdr
         if &brand != b"jpx " && jp2h.is_none_or(|h| h.find(b"ihdr").is_none()) {
             return Err(Error::invalid("JP2 file", "no ihdr box"));

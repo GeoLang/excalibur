@@ -11,6 +11,7 @@ mod icc;
 pub mod index;
 pub mod io;
 pub mod jp2;
+pub mod mj2;
 pub mod orient;
 pub mod output;
 pub mod profile;

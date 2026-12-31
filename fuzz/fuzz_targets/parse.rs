@@ -2,6 +2,11 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    if let Ok(movie) = excalibur::mj2::Movie::parse(data) {
+        for frame in 0..movie.frames.len().min(4) {
+            let _ = movie.frame(data, frame);
+        }
+    }
     if let Ok(doc) = excalibur::Document::parse(data) {
         let cs = &doc.codestream;
         let _ = cs.siz.tile_count();

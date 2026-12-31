@@ -12,6 +12,7 @@ use excalibur::decode::{Component, Image};
 use excalibur::jp2::{
     Colour, GmlDocument, JBox, Meta, Resolution, box_header, colour_space_name, gml_box,
 };
+use excalibur::mj2::{Movie, is_movie};
 use excalibur::orient::Orientation;
 use excalibur::{Document, RenderOptions, Rendered, Space, Stream, io};
 
@@ -28,6 +29,8 @@ const DECODE: &str = "decode options:
   --region X,Y,W,H      decode this area of the full-resolution image
   --tile N              decode tile N
   --layer N             JPX compositing layer N, rendered with its own colour (default 0)
+  --frame N             decode frame N of a Motion JPEG 2000 file; without it every frame is written,
+                        numbered: out.png becomes out_000.png, out_001.png and so on
   --codestream N        codestream N of a JP2-family file, its components as they are coded
   --size WxH            smallest resolution at least WxH, with layers in proportion
   --rotate 90|180|270 --flip h|v --transpose   reorient the picture, in the order given
@@ -449,6 +452,7 @@ struct Decode {
     orient: Orientation,
     layer: Option<usize>,
     codestream: Option<usize>,
+    frame: Option<usize>,
     bits: Vec<(u8, bool)>,
     rgb: bool,
     opaque: bool,
@@ -514,6 +518,7 @@ impl Decode {
                 "--tile" => d.tile = Some(value()?.parse()?),
                 "--layer" => d.layer = Some(value()?.parse()?),
                 "--codestream" => d.codestream = Some(value()?.parse()?),
+                "--frame" => d.frame = Some(value()?.parse()?),
                 "--size" => d.size = Some(pair(value()?, 'x')?),
                 "--rotate" => {
                     let v = value()?;
@@ -623,7 +628,19 @@ fn decode_file(input: &str, output: &str, d: &Decode) -> Result<(), Box<dyn std:
     if d.stats {
         print_stats(&data, &d.view)?;
     }
-    let done = write_decoded(input, &data, output, d);
+    if is_movie(&data) {
+        return write_frames(input, &data, output, d);
+    }
+    if d.frame.is_some() {
+        return Err("--frame needs a Motion JPEG 2000 file".into());
+    }
+    remove_if_failed(output, write_decoded(input, &data, output, d))
+}
+
+fn remove_if_failed(
+    output: &str,
+    done: Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if done.is_err() {
         let stem = output.rsplit_once('.').map_or(output, |(s, _)| s);
         MADE.lock()
@@ -637,6 +654,37 @@ fn decode_file(input: &str, output: &str, d: &Decode) -> Result<(), Box<dyn std:
             });
     }
     done
+}
+
+fn write_frames(
+    input: &str,
+    data: &[u8],
+    output: &str,
+    d: &Decode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if d.codestream.is_some() || d.layer.is_some() {
+        return Err("a Motion JPEG 2000 file takes --frame, not --codestream or --layer".into());
+    }
+    let movie = Movie::parse(data)?;
+    let write = |frame: usize, output: &str| {
+        let doc = match d.strict {
+            true => movie.frame_strict(data, frame)?,
+            false => movie.frame(data, frame)?,
+        };
+        write_document(input, doc, data, output, d)
+    };
+    if let Some(frame) = d.frame {
+        return remove_if_failed(output, write(frame, output));
+    }
+    let (stem, extension) = output
+        .rsplit_once('.')
+        .ok_or("the output needs an extension")?;
+    for frame in 0..movie.frames.len() {
+        let output = format!("{stem}_{frame:03}.{extension}");
+        remove_if_failed(&output, write(frame, &output))
+            .map_err(|e| format!("frame {frame}: {e}"))?;
+    }
+    Ok(())
 }
 
 fn write_index(path: &str, file: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
@@ -1046,12 +1094,22 @@ fn write_decoded(
     output: &str,
     d: &Decode,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut doc = match (d.codestream, d.layer) {
+    let doc = match (d.codestream, d.layer) {
         (Some(c), _) => Document::parse_codestream(data, c)?,
         (None, Some(l)) => Document::parse_layer(data, l)?,
         _ if d.strict => Document::parse_strict(data)?,
         _ => Document::parse_main_header(data)?,
     };
+    write_document(input, doc, data, output, d)
+}
+
+fn write_document(
+    input: &str,
+    mut doc: Document,
+    data: &[u8],
+    output: &str,
+    d: &Decode,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(b) = d.budget {
         let siz = &doc.codestream.siz;
         let pixels = (siz.width - siz.x0) as f64 * (siz.height - siz.y0) as f64;
@@ -2948,7 +3006,17 @@ fn record(path: &str) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 fn describe(data: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    let doc = Document::parse(data)?;
+    let doc = if is_movie(data) {
+        let movie = Movie::parse(data)?;
+        println!(
+            "Motion JPEG 2000: {} frames, {:.3} s, the first one:",
+            movie.frames.len(),
+            movie.seconds()
+        );
+        movie.frame(data, 0)?
+    } else {
+        Document::parse(data)?
+    };
     if let Some(jp2) = &doc.jp2 {
         println!(
             "file: JP2 family, brand '{}', compatible {}",

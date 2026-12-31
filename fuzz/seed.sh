@@ -27,6 +27,7 @@ enc "$T/c.ppm" j2k --irreversible --quality 50 --order CPRL --ppt --poc 0,0,1,6,
 for d in "$ROOT"/tests/fixtures "$ROOT"/tests/conformance/input/conformance; do
   [ -d "$d" ] && find "$d" -size -40k \( -name '*.j2k' -o -name '*.j2c' -o -name '*.jp2' -o -name '*.jph' -o -name '*.jpx' \) -exec cp {} "$C/decode/" \;
 done
+cp "$ROOT"/crates/excalibur/tests/fixtures/*.mj2 "$C/parse/"
 for t in parse render; do cp "$C"/decode/* "$C/$t/"; done
 for f in "$C"/decode/*; do
   printf '\x00\x00\x01\x01\x08\x08\x01' | cat - "$f" > "$C/api/$(basename "$f")"
