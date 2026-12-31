@@ -19,9 +19,9 @@ open(f"{t}/d.pgm", "wb").write(b"P5\n%d %d\n4095\n" % (w, h) + b"".join(((x * y 
 PY
 
 n=0
-enc() { n=$((n + 1)); "$P" encode "$1" "$T/e$n.$2" "${@:3}" 2>/dev/null && cp "$T/e$n.$2" "$C/decode/" || true; }
+enc() { n=$((n + 1)); "$P" encode "$1" "$T/e$n.$2" "${@:3}"; cp "$T/e$n.$2" "$C/decode/"; }
 enc "$T/g.pgm" j2k
-enc "$T/c.ppm" jp2 --rate 1,2 --order RPCL --tiles 16x16 --sop --eph --tlm --plt
+enc "$T/c.ppm" jp2 --rate 12,24 --order RPCL --tiles 16x16 --sop --eph --tlm --plt
 enc "$T/d.pgm" j2k --modes BYPASS,RESET,RESTART,CAUSAL,ERTERM,SEGMARK --tile-parts R --ppm
 enc "$T/c.ppm" j2k --irreversible --quality 50 --order CPRL --ppt --poc 0,0,1,6,3,PCRL
 for d in "$ROOT"/tests/fixtures "$ROOT"/tests/conformance/input/conformance; do
@@ -35,7 +35,7 @@ done
 i=0
 exts="tif png"
 for ext in $exts; do
-  "$P" decode "$C/decode/e2.jp2" "$T/o.$ext" 2>/dev/null
+  "$P" decode "$C/decode/e2.jp2" "$T/o.$ext"
   printf "\\x$(printf %02x $i)" | cat - "$T/o.$ext" > "$C/io/$ext"
   i=$((i + 1))
 done
