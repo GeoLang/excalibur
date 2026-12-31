@@ -296,14 +296,21 @@ fn views() -> Vec<View> {
 
 fn check_url_decodes_as_its_file(bytes: &[u8], case: &str) {
     let server = serve(bytes.to_vec(), Duration::ZERO, |_, _| Answer::Range);
-    let source = Source::open_remote(&server.url, options()).unwrap();
-    for view in views() {
-        let mut doc = Document::parse_main_header(&source).unwrap();
-        doc.walk_view(&source, &view).unwrap();
-        let expected = Document::parse(bytes).unwrap();
-        let expected = expected.decode_view(bytes, &view).unwrap();
-        let decoded = doc.decode_view(&source, &view).unwrap();
-        assert!(decoded == expected, "{case} {view:?}");
+    for ahead_bytes in [RemoteOptions::default().ahead_bytes, 20_000] {
+        let options = RemoteOptions {
+            request_bytes: 5000,
+            ahead_bytes,
+            ..options()
+        };
+        let source = Source::open_remote(&server.url, options).unwrap();
+        for view in views() {
+            let mut doc = Document::parse_main_header(&source).unwrap();
+            doc.walk_view(&source, &view).unwrap();
+            let expected = Document::parse(bytes).unwrap();
+            let expected = expected.decode_view(bytes, &view).unwrap();
+            let decoded = doc.decode_view(&source, &view).unwrap();
+            assert!(decoded == expected, "{case} {ahead_bytes} {view:?}");
+        }
     }
 }
 
@@ -377,8 +384,14 @@ fn urls_of_every_packet_header_layout_decode_as_their_files() {
         ),
     ];
     for (case, options) in layouts {
-        let bytes = encode::encode(&image, &options).unwrap();
-        check_url_decodes_as_its_file(&bytes, case);
+        for tlm in [true, false] {
+            let options = Options {
+                tlm,
+                ..options.clone()
+            };
+            let bytes = encode::encode(&image, &options).unwrap();
+            check_url_decodes_as_its_file(&bytes, &format!("{case} {tlm}"));
+        }
     }
 }
 
@@ -590,4 +603,123 @@ fn tile_headers_are_downloaded_once() {
         let header = &times_asked[part.offset..part.data.start];
         assert!(header.iter().all(|&times| times == 1), "tile {}", part.tile);
     }
+}
+
+const FEW_BYTES_AHEAD: usize = 20_000;
+
+fn bytes_without_a_tlm() -> Vec<u8> {
+    let options = Options {
+        tile_size: Some((64, 64)),
+        tlm: false,
+        ..Options::default()
+    };
+    encode::encode(&picture(), &options).unwrap()
+}
+
+fn open_with_few_bytes_ahead(server: &Server) -> Source {
+    let options = RemoteOptions {
+        request_bytes: 5000,
+        ahead_bytes: FEW_BYTES_AHEAD,
+        ..options()
+    };
+    Source::open_remote(&server.url, options).unwrap()
+}
+
+fn bytes_asked(server: &Server) -> usize {
+    let asked = server.asked.lock().unwrap();
+    asked.iter().map(|span| span.len()).sum()
+}
+
+#[test]
+fn the_first_rows_are_decoded_before_the_last_ones_are_requested() {
+    let bytes = bytes_without_a_tlm();
+    let server = serve(bytes.clone(), Duration::ZERO, |_, _| Answer::Range);
+    let source = open_with_few_bytes_ahead(&server);
+    let mut doc = Document::parse_main_header(&source).unwrap();
+    doc.walk_view(&source, &View::default()).unwrap();
+    let mut asked_at_first_rows = None;
+    doc.decode_view_stripes(&source, &View::default(), &mut |_| {
+        asked_at_first_rows.get_or_insert_with(|| bytes_asked(&server));
+        Ok(())
+    })
+    .unwrap();
+    let asked = asked_at_first_rows.unwrap();
+    let row_bytes = bytes.len() / doc.codestream.siz.tiles_down() as usize;
+    let most = 2 * (FEW_BYTES_AHEAD + row_bytes);
+    assert!(most < bytes.len() / 2, "{most} of {}", bytes.len());
+    assert!(asked <= most, "{asked} of {}", bytes.len());
+}
+
+type Decoded = (Vec<Vec<i32>>, Vec<String>);
+
+fn rows_and_warnings(doc: &Document, file: &[u8]) -> Decoded {
+    let mut rows = vec![Vec::new(); 3];
+    let warnings = doc.decode_view_stripes(file, &View::default(), &mut |stripe| {
+        for (rows, component) in rows.iter_mut().zip(&stripe.components) {
+            rows.extend_from_slice(&component.data);
+        }
+        Ok(())
+    });
+    let mut warnings: Vec<_> = warnings.unwrap().iter().map(ToString::to_string).collect();
+    warnings.sort();
+    (rows, warnings)
+}
+
+fn check_rows_and_warnings(bytes: &[u8]) -> Vec<String> {
+    let expected = rows_and_warnings(&Document::parse(bytes).unwrap(), bytes);
+    let server = serve(bytes.to_vec(), Duration::ZERO, |_, _| Answer::Range);
+    let source = open_with_few_bytes_ahead(&server);
+    let doc = Document::parse_main_header(&source).unwrap();
+    let (rows, warnings) = rows_and_warnings(&doc, &source);
+    assert!(rows == expected.0);
+    assert_eq!(warnings, expected.1);
+    warnings
+}
+
+#[test]
+fn tiles_in_reverse_order_decode_from_a_url() {
+    let bytes = bytes_without_a_tlm();
+    let parts = Document::parse(&bytes).unwrap().codestream.tile_parts;
+    let mut reversed = bytes[..parts[0].offset].to_vec();
+    for part in parts.iter().rev() {
+        reversed.extend_from_slice(&bytes[part.offset..part.data.end]);
+    }
+    reversed.extend_from_slice(&bytes[parts[parts.len() - 1].data.end..]);
+    assert!(check_rows_and_warnings(&reversed).is_empty());
+}
+
+#[test]
+fn a_file_without_one_of_its_tiles_decodes_from_a_url() {
+    let bytes = bytes_without_a_tlm();
+    let parts = Document::parse(&bytes).unwrap().codestream.tile_parts;
+    let lost = &parts[parts.len() / 2];
+    let mut shorter = bytes[..lost.offset].to_vec();
+    shorter.extend_from_slice(&bytes[lost.data.end..]);
+    check_rows_and_warnings(&shorter);
+}
+
+#[test]
+fn a_damaged_tile_part_header_gives_the_same_warnings_from_a_url() {
+    let mut bytes = bytes_without_a_tlm();
+    let parts = Document::parse(&bytes).unwrap().codestream.tile_parts;
+    bytes[parts[parts.len() / 2].offset + 1] = 0;
+    assert!(!check_rows_and_warnings(&bytes).is_empty());
+}
+
+#[test]
+fn two_decodes_of_one_source_do_not_free_the_bytes_of_each_other() {
+    let bytes = bytes_without_a_tlm();
+    let expected = Document::parse(&bytes).unwrap();
+    let expected = expected.decode_view(&bytes, &View::default()).unwrap();
+    let server = serve(bytes, Duration::from_millis(1), |_, _| Answer::Range);
+    let source = open_with_few_bytes_ahead(&server);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let doc = Document::parse_main_header(&source).unwrap();
+                let decoded = doc.decode_view(&source, &View::default()).unwrap();
+                assert!(decoded == expected);
+            });
+        }
+    });
 }

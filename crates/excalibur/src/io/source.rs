@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "remote")]
-pub(crate) use super::remote::TileDownloads;
-#[cfg(feature = "remote")]
 use super::remote::{self, Remote, RemoteOptions, TileSpans};
+#[cfg(feature = "remote")]
+pub(crate) use super::remote::{Download, TileDownloads};
 
 #[derive(Debug)]
 pub struct Source {
@@ -327,6 +327,30 @@ pub(crate) fn download_tiles(
         file.base,
         tiles.collect(),
     ))
+}
+
+pub(crate) fn free_downloads_but(file: &[u8], needed: impl Iterator<Item = Range<usize>>) {
+    let Some((origin, base)) = origin_of(file) else {
+        return;
+    };
+    let in_file = |span: Range<usize>| base + span.start as u64..base + span.end as u64;
+    let needed: Vec<Range<u64>> = needed.map(in_file).collect();
+    match origin {
+        Origin::File(_) => drop(needed),
+        #[cfg(feature = "remote")]
+        Origin::Remote(remote) => remote.free_all_but(&needed),
+    }
+}
+
+#[cfg(not(feature = "remote"))]
+#[derive(Debug)]
+pub(crate) enum Download {}
+
+#[cfg(not(feature = "remote"))]
+impl Download {
+    pub(crate) fn ahead_bytes(&self) -> usize {
+        match *self {}
+    }
 }
 
 #[cfg(not(feature = "remote"))]

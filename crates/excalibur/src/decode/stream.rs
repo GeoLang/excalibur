@@ -11,7 +11,7 @@ use super::t2::{self, Tile, TileComponent};
 use super::xfer::{Feed, Job, Lower, Part, Seen, Strip, Upper, Window, fit};
 use crate::codestream::{Codestream, Progression, TilePart};
 use crate::error::{Error, Result};
-use crate::io::source;
+use crate::io::source::{self, Download};
 use crate::sched::{self, Scope};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -494,7 +494,7 @@ pub(super) fn stream(
     big: Option<bool>,
     sink: Sink,
 ) -> Result<Vec<Error>> {
-    stream_with(cs, data, reduce, area, big, None, sink)
+    stream_view(cs, data, reduce, area, big, None, sink)
 }
 
 pub(super) fn stream_planes(
@@ -512,7 +512,105 @@ pub(super) fn stream_planes(
         .collect();
     let pl = Planes { specs, rows: &rows };
     let mut noop = |_: &mut Out| Ok(());
-    stream_with(cs, data, reduce, area, None, Some(pl), &mut noop)
+    stream_view(cs, data, reduce, area, None, Some(pl), &mut noop)
+}
+
+struct Damage {
+    undecoded: usize,
+    warnings: Vec<Error>,
+}
+
+fn stream_view(
+    cs: &Codestream,
+    data: &[u8],
+    reduce: u32,
+    area: Rect,
+    big: Option<bool>,
+    planes: Option<Planes<'_>>,
+    sink: Sink,
+) -> Result<Vec<Error>> {
+    let tiles = geom::tiles_over(&cs.siz, area);
+    let unwalked = tiles.iter().find(|&&t| !cs.tile_walked(t));
+    let damage = match unwalked {
+        None => stream_with(cs, data, reduce, area, big, planes, sink)?,
+        Some(_) if cs.decodes_while_downloading(data) => {
+            stream_downloading(cs, data, area, &tiles, |walked, band| {
+                stream_with(walked, data, reduce, band, big, planes, &mut *sink)
+            })?
+        }
+        Some(tile) => {
+            return Err(Error::invalid(
+                "tile",
+                format!("tile {tile} lies past the tile-parts walked so far"),
+            ));
+        }
+    };
+    let Damage {
+        undecoded,
+        mut warnings,
+    } = damage;
+    if undecoded as u64 == cs.siz.tile_count() {
+        return Err(warnings.swap_remove(0));
+    }
+    Ok(warnings)
+}
+
+fn stream_downloading(
+    cs: &Codestream,
+    data: &[u8],
+    area: Rect,
+    tiles: &[u32],
+    mut decode: impl FnMut(&Codestream, Rect) -> Result<Damage>,
+) -> Result<Damage> {
+    let siz = &cs.siz;
+    let mut walked = cs.clone();
+    walked.forget_tlm_tiles();
+    let mut download = None;
+    let mut warnings = Vec::new();
+    let mut undecoded = 0;
+    let mut left = tiles;
+    let mut y0 = area.y0;
+    while !left.is_empty() {
+        let start = walked.walked_bytes();
+        let mut y1 = y0;
+        loop {
+            let row = left[0] / siz.tiles_across();
+            let in_row = left.partition_point(|t| t / siz.tiles_across() == row);
+            let (tiles, later) = left.split_at(in_row);
+            left = later;
+            if left.is_empty() && area == geom::image_rect(siz) {
+                walked.walk_to_the_end(data, &mut download)?;
+            } else {
+                walked.walk_sequentially(data, tiles, &mut download)?;
+            }
+            if left.is_empty() {
+                y1 = area.y1;
+                break;
+            }
+            y1 = y1.max(geom::tile_owned(siz, tiles[0]).y1);
+            let ahead = download.as_ref().map_or(0, Download::ahead_bytes);
+            if walked.walked_bytes() - start >= ahead {
+                break;
+            }
+        }
+        if left.is_empty() {
+            download = None;
+        }
+        let band = Rect { y0, y1, ..area };
+        let damage = decode(&walked, band)?;
+        warnings.extend(damage.warnings);
+        warnings.append(&mut walked.warnings.split_off(cs.warnings.len()));
+        undecoded += damage.undecoded;
+        y0 = y1;
+        let later_parts = left.iter().flat_map(|&t| walked.parts(t));
+        let later_parts = later_parts.map(|part| part.offset..part.data.end);
+        let not_walked = (!left.is_empty()).then_some(walked.walked_bytes()..data.len());
+        source::free_downloads_but(data, later_parts.chain(not_walked));
+    }
+    Ok(Damage {
+        undecoded,
+        warnings,
+    })
 }
 
 // with 8 threads, tiles that read for themselves slow a region of 64 tiles by 8% and speed up one of 1024 by 12%
@@ -556,17 +654,8 @@ fn stream_with(
     big: Option<bool>,
     planes: Option<Planes<'_>>,
     sink: Sink,
-) -> Result<Vec<Error>> {
+) -> Result<Damage> {
     let siz = &cs.siz;
-    if let Some(tile) = geom::tiles_over(siz, area)
-        .into_iter()
-        .find(|&t| !cs.tile_walked(t))
-    {
-        return Err(Error::invalid(
-            "tile",
-            format!("tile {tile} lies past the tile-parts walked so far"),
-        ));
-    }
     let across = siz.tiles_across();
     let mut out = Out::new(big);
     let mut warnings = Vec::new();
@@ -911,18 +1000,10 @@ fn stream_with(
             sink(&mut out)?;
         }
     }
-    warnings_of_a_picture(cs, undecoded, warnings)
-}
-
-fn warnings_of_a_picture(
-    cs: &Codestream,
-    undecoded: usize,
-    mut warnings: Vec<Error>,
-) -> Result<Vec<Error>> {
-    if undecoded as u64 == cs.siz.tile_count() {
-        return Err(warnings.swap_remove(0));
-    }
-    Ok(warnings)
+    Ok(Damage {
+        undecoded,
+        warnings,
+    })
 }
 
 fn whole_tile(
@@ -986,7 +1067,7 @@ fn by_tiles(
     open: usize,
     whole: bool,
     slim: bool,
-) -> Result<Vec<Error>> {
+) -> Result<Damage> {
     let open = open.min(rows.len());
     let job = Tiles {
         cs,
@@ -1044,8 +1125,10 @@ fn by_tiles(
     hand.into_inner().unwrap_or_else(|e| e.into_inner()).sent?;
     let mut warned = warned.into_inner().unwrap_or_else(|e| e.into_inner());
     warned.sort_by_key(|w| w.0);
-    let warnings = warned.into_iter().flat_map(|w| w.1).collect();
-    warnings_of_a_picture(cs, undecoded.into_inner(), warnings)
+    Ok(Damage {
+        undecoded: undecoded.into_inner(),
+        warnings: warned.into_iter().flat_map(|w| w.1).collect(),
+    })
 }
 
 fn put(o: &Out, x: &[usize], at: &mut [usize], out: &Dst) {

@@ -271,6 +271,11 @@ impl Document {
             Some(v) => v.as_slice(),
             None => &file[self.codestream_offset..],
         };
+        let seeks_tiles = view.region.is_some() && self.codestream.seeks_with_tlm();
+        if view.layers.is_none() && !seeks_tiles && self.codestream.decodes_while_downloading(data)
+        {
+            return Ok(());
+        }
         if view.region.is_none() {
             return self.codestream.walk_all(data);
         }

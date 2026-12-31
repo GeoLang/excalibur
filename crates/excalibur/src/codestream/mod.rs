@@ -8,9 +8,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-#[cfg(feature = "remote")]
-use crate::io::remote::Download;
-use crate::io::source::{self, Origin};
+use crate::io::source::{self, Download, Origin};
 use crate::reader::Reader;
 pub use params::*;
 pub use part2::Part2;
@@ -324,7 +322,6 @@ impl PartialEq for SotWalk {
 struct HeaderReads<'d> {
     data: &'d [u8],
     origin: Option<(Origin, u64)>,
-    #[cfg(feature = "remote")]
     download: Option<Download>,
     held: Vec<u8>,
     held_start: usize,
@@ -337,7 +334,6 @@ impl<'d> HeaderReads<'d> {
             data,
             // linux reads megabytes around each page fault in a cold mapped file
             origin: source::origin_of(data),
-            #[cfg(feature = "remote")]
             download: None,
             held: Vec::new(),
             held_start: 0,
@@ -584,10 +580,40 @@ impl Codestream {
 
     pub(crate) fn walk_all(&mut self, data: &[u8]) -> Result<()> {
         self.forget_tlm_tiles();
-        self.walk_until(data, |_| false)
+        self.walk_to_the_end(data, &mut None)
     }
 
-    fn forget_tlm_tiles(&mut self) {
+    pub(crate) fn walk_to_the_end(
+        &mut self,
+        data: &[u8],
+        download: &mut Option<Download>,
+    ) -> Result<()> {
+        self.walk_until(data, download, |_| false)
+    }
+
+    pub(crate) fn walked_bytes(&self) -> usize {
+        self.walk.next_sot
+    }
+
+    pub(crate) fn seeks_with_tlm(&self) -> bool {
+        self.walk.seeks_with_tlm
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn decodes_while_downloading(&self, data: &[u8]) -> bool {
+        let reads = HeaderReads::new(data, self.walk.counts);
+        // part 2 tile headers can change the type of the samples
+        !self.siz.is_part2()
+            && matches!(reads.origin, Some((Origin::Remote(_), _)))
+            && self.tlm_headers(&reads).starts.is_empty()
+    }
+
+    #[cfg(not(feature = "remote"))]
+    pub(crate) fn decodes_while_downloading(&self, _data: &[u8]) -> bool {
+        false
+    }
+
+    pub(crate) fn forget_tlm_tiles(&mut self) {
         if self.walk.seeks_with_tlm {
             self.walk.seeks_with_tlm = false;
             self.tile_parts.clear();
@@ -598,7 +624,7 @@ impl Codestream {
 
     pub(crate) fn walk_through(&mut self, data: &[u8], tiles: &[u32]) -> Result<()> {
         if !self.walk.seeks_with_tlm {
-            return self.walk_sequentially(data, tiles);
+            return self.walk_sequentially(data, tiles, &mut None);
         }
         match self.tile_parts_from_tlm(data, tiles) {
             Ok(parts) => {
@@ -615,7 +641,7 @@ impl Codestream {
                 wanted.sort_unstable();
                 wanted.dedup();
                 self.forget_tlm_tiles();
-                self.walk_sequentially(data, &wanted)
+                self.walk_sequentially(data, &wanted, &mut None)
             }
         }
     }
@@ -690,14 +716,19 @@ impl Codestream {
         Ok(parts)
     }
 
-    fn walk_sequentially(&mut self, data: &[u8], tiles: &[u32]) -> Result<()> {
+    pub(crate) fn walk_sequentially(
+        &mut self,
+        data: &[u8],
+        tiles: &[u32],
+        download: &mut Option<Download>,
+    ) -> Result<()> {
         let mut missing = tiles.iter().filter(|&&t| !self.tile_walked(t)).count();
         if missing == 0 {
             return Ok(());
         }
         let mut counted = self.tile_parts.len();
         let mut last_wanted_part = 0;
-        self.walk_until(data, |cs| {
+        self.walk_until(data, download, |cs| {
             for part in &cs.tile_parts[counted..] {
                 if tiles.binary_search(&(part.tile as u32)).is_ok() {
                     last_wanted_part = part.offset;
@@ -746,19 +777,26 @@ impl Codestream {
         }
     }
 
-    fn walk_until(&mut self, data: &[u8], mut done: impl FnMut(&Codestream) -> bool) -> Result<()> {
+    fn walk_until(
+        &mut self,
+        data: &[u8],
+        download: &mut Option<Download>,
+        mut done: impl FnMut(&Codestream) -> bool,
+    ) -> Result<()> {
         if self.walk.finished {
             return Ok(());
         }
         let tile_count = self.siz.tile_count();
         let ends_with_eoc = self.walk.ends_with_eoc;
         let mut reads = HeaderReads::new(data, self.walk.counts);
+        reads.download = download.take();
         let mut offset = self.walk.next_sot;
         #[cfg(feature = "remote")]
         let mut tlm_headers = self.tlm_headers(&reads);
         #[cfg(feature = "remote")]
         if let Some((Origin::Remote(remote), base)) = &reads.origin
             && tlm_headers.starts.is_empty()
+            && reads.download.is_none()
         {
             reads.download = Some(remote.download_from(base + offset as u64));
         }
@@ -836,6 +874,7 @@ impl Codestream {
             let walked = base + self.walk.next_sot as u64..base + offset as u64;
             remote.wait_for(walked, download)?;
         }
+        *download = reads.download;
         self.walk.next_sot = offset;
         self.walk.counts = reads.counts;
         if offset < data.len() {
