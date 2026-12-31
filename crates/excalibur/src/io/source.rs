@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "remote")]
-use super::remote::{self, Remote, RemoteOptions};
+pub(crate) use super::remote::TileDownloads;
+#[cfg(feature = "remote")]
+use super::remote::{self, Remote, RemoteOptions, TileSpans};
 
 #[derive(Debug)]
 pub struct Source {
@@ -301,6 +303,52 @@ impl Fetch {
             .into_par_iter()
             .try_for_each(|(start, piece)| origin.read_exact_at(piece, base + start as u64))
     }
+}
+
+#[cfg(feature = "remote")]
+pub(crate) fn download_tiles(
+    file: &Fetch,
+    tiles: impl Iterator<Item = (u32, Vec<Range<usize>>)>,
+) -> Option<TileDownloads> {
+    let Origin::Remote(remote) = &file.origin else {
+        return None;
+    };
+    let end = file.buffer.len();
+    let in_file = |at: usize| file.base + at.min(end) as u64;
+    let tiles = tiles.map(|(tile, spans)| TileSpans {
+        tile,
+        spans: spans
+            .into_iter()
+            .map(|span| in_file(span.start)..in_file(span.end))
+            .collect(),
+    });
+    Some(TileDownloads::new(
+        remote.clone(),
+        file.base,
+        tiles.collect(),
+    ))
+}
+
+#[cfg(not(feature = "remote"))]
+pub(crate) enum TileDownloads {}
+
+#[cfg(not(feature = "remote"))]
+impl TileDownloads {
+    pub(crate) fn read(
+        &self,
+        _tile: u32,
+        _arrived: impl FnMut(usize, &[u8]),
+    ) -> std::io::Result<()> {
+        match *self {}
+    }
+}
+
+#[cfg(not(feature = "remote"))]
+pub(crate) fn download_tiles(
+    _file: &Fetch,
+    _tiles: impl Iterator<Item = (u32, Vec<Range<usize>>)>,
+) -> Option<TileDownloads> {
+    None
 }
 
 #[cfg(target_family = "wasm")]

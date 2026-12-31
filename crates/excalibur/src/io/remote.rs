@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::ops::Range;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE};
@@ -20,6 +20,7 @@ pub struct RemoteOptions {
     pub merge_gap_bytes: usize,
     pub first_read_bytes: usize,
     pub headers_at_once: usize,
+    pub ahead_bytes: usize,
     pub tries: u32,
     pub retry_delay: Duration,
     pub connect_timeout: Duration,
@@ -35,6 +36,7 @@ impl Default for RemoteOptions {
             merge_gap_bytes: 64 << 10,
             first_read_bytes: 256 << 10,
             headers_at_once: 1000,
+            ahead_bytes: 128 << 20,
             tries: 4,
             retry_delay: Duration::from_millis(200),
             connect_timeout: Duration::from_secs(10),
@@ -50,7 +52,7 @@ pub struct Remote {
     requests: Arc<Requests>,
     slots: Arc<Semaphore>,
     first: Vec<u8>,
-    pieces: RwLock<BTreeMap<u64, Vec<u8>>>,
+    pieces: RwLock<Pieces>,
     len: u64,
 }
 
@@ -88,6 +90,53 @@ fn file_bytes(headers: &HeaderMap, span: &Range<u64>) -> Option<u64> {
     let (start, _) = sent.split_once('-')?;
     let total = total.parse().ok()?;
     (start.parse() == Ok(span.start)).then_some(total)
+}
+
+type Pieces = BTreeMap<u64, Vec<u8>>;
+
+fn pieces_over(pieces: &Pieces, span: Range<u64>) -> impl Iterator<Item = (u64, &[u8])> {
+    let before = pieces.range(..=span.start).next_back();
+    let inside = pieces.range(span.start.saturating_add(1)..span.end.max(span.start + 1));
+    let all = before.into_iter().chain(inside);
+    all.map(|(&start, bytes)| (start, &bytes[..]))
+}
+
+fn gaps<'a>(
+    pieces: impl Iterator<Item = (u64, &'a [u8])>,
+    span: Range<u64>,
+    mut downloaded: impl FnMut(u64, &[u8]),
+) -> Vec<Range<u64>> {
+    let mut gaps = Vec::new();
+    let mut at = span.start;
+    for (start, bytes) in pieces {
+        let end = span.end.min(start + bytes.len() as u64);
+        if end <= at {
+            continue;
+        }
+        if start > at {
+            gaps.push(at..start);
+            at = start;
+        }
+        downloaded(at, &bytes[(at - start) as usize..(end - start) as usize]);
+        at = end;
+    }
+    if at < span.end {
+        gaps.push(at..span.end);
+    }
+    gaps
+}
+
+fn merged(mut spans: Vec<Range<u64>>, gap_bytes: u64) -> Vec<Range<u64>> {
+    spans.retain(|s| !s.is_empty());
+    spans.sort_unstable_by_key(|s| s.start);
+    let mut runs: Vec<Range<u64>> = Vec::new();
+    for span in spans {
+        match runs.last_mut() {
+            Some(run) if span.start <= run.end + gap_bytes => run.end = run.end.max(span.end),
+            _ => runs.push(span),
+        }
+    }
+    runs
 }
 
 fn is_passing(status: StatusCode) -> bool {
@@ -228,21 +277,11 @@ impl Remote {
         self.requests.options.headers_at_once
     }
 
-    fn requests_for(&self, mut spans: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    fn requests_for(&self, spans: Vec<Range<u64>>) -> Vec<Range<u64>> {
         let options = &self.requests.options;
-        spans.retain(|s| !s.is_empty());
-        spans.sort_unstable_by_key(|s| s.start);
-        let mut runs: Vec<Range<u64>> = Vec::new();
-        for span in spans {
-            match runs.last_mut() {
-                Some(run) if span.start <= run.end + options.merge_gap_bytes as u64 => {
-                    run.end = run.end.max(span.end);
-                }
-                _ => runs.push(span),
-            }
-        }
         let step = options.request_bytes as u64;
-        runs.into_iter()
+        merged(spans, options.merge_gap_bytes as u64)
+            .into_iter()
             .flat_map(|run| {
                 let starts = (run.start..run.end).step_by(options.request_bytes);
                 starts.map(move |start| start..(start + step).min(run.end))
@@ -261,10 +300,17 @@ impl Remote {
                 outside.start, outside.end, self.len
             )));
         }
-        let mut replies = self.send(spans);
+        self.receive(&mut self.send(spans), |start, body| arrived(start, &body))
+    }
+
+    fn receive(
+        &self,
+        replies: &mut Replies,
+        mut arrived: impl FnMut(u64, Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
         while let Some(reply) = self.runtime.block_on(replies.join_next()) {
             let (start, body) = reply.map_err(io::Error::other)??;
-            arrived(start, &body)?;
+            arrived(start, body)?;
         }
         Ok(())
     }
@@ -283,32 +329,33 @@ impl Remote {
         replies
     }
 
-    fn gaps(&self, span: Range<u64>, mut downloaded: impl FnMut(u64, &[u8])) -> Vec<Range<u64>> {
-        let mut gaps = Vec::new();
-        if span.is_empty() {
-            return gaps;
-        }
+    fn gaps(&self, span: Range<u64>, downloaded: impl FnMut(u64, &[u8])) -> Vec<Range<u64>> {
         let pieces = self.pieces.read().unwrap_or_else(|e| e.into_inner());
-        let before = pieces.range(..=span.start).next_back();
-        let inside = pieces.range(span.start + 1..span.end);
-        let first = std::iter::once((&0, &self.first));
-        let mut at = span.start;
-        for (&start, bytes) in first.chain(before).chain(inside) {
-            let end = span.end.min(start + bytes.len() as u64);
-            if end <= at {
-                continue;
+        let first = std::iter::once((0, &self.first[..]));
+        gaps(
+            first.chain(pieces_over(&pieces, span.clone())),
+            span,
+            downloaded,
+        )
+    }
+
+    pub(crate) fn keep(&self, spans: Vec<Range<u64>>) -> io::Result<()> {
+        let spans = merged(spans, 0).into_iter();
+        let missing: Vec<_> = spans.flat_map(|s| self.gaps(s, |_, _| {})).collect();
+        let bytes = missing.iter().map(|s| s.end - s.start).sum();
+        crate::reserve_later(bytes).map_err(io::Error::other)?;
+        self.read(missing.clone(), |start, body| {
+            let end = start + body.len() as u64;
+            let mut pieces = self.pieces.write().unwrap_or_else(|e| e.into_inner());
+            for span in &missing {
+                let (from, to) = (span.start.max(start), span.end.min(end));
+                if from < to {
+                    let piece = &body[(from - start) as usize..(to - start) as usize];
+                    pieces.insert(from, piece.to_vec());
+                }
             }
-            if start > at {
-                gaps.push(at..start);
-                at = start;
-            }
-            downloaded(at, &bytes[(at - start) as usize..(end - start) as usize]);
-            at = end;
-        }
-        if at < span.end {
-            gaps.push(at..span.end);
-        }
-        gaps
+            Ok(())
+        })
     }
 
     pub(crate) fn download_from(&self, start: u64) -> Download {
@@ -348,6 +395,148 @@ impl Remote {
             out[start..start + bytes.len()].copy_from_slice(bytes);
             Ok(())
         })
+    }
+}
+
+pub(crate) struct TileSpans {
+    pub(crate) tile: u32,
+    pub(crate) spans: Vec<Range<u64>>,
+}
+
+struct TileGroup {
+    replies: Mutex<Replies>,
+    pieces: OnceLock<Result<Pieces, String>>,
+}
+
+struct RequestedTile {
+    spans: Vec<Range<u64>>,
+    bytes: u64,
+    group: Arc<TileGroup>,
+}
+
+struct TileQueue {
+    waiting: VecDeque<TileSpans>,
+    requested: BTreeMap<u32, RequestedTile>,
+    ahead_bytes: u64,
+}
+
+pub(crate) struct TileDownloads {
+    remote: Arc<Remote>,
+    base: u64,
+    queue: Mutex<TileQueue>,
+}
+
+impl TileDownloads {
+    pub(crate) fn new(remote: Arc<Remote>, base: u64, tiles: Vec<TileSpans>) -> TileDownloads {
+        let mut queue = TileQueue {
+            waiting: tiles.into(),
+            requested: BTreeMap::new(),
+            ahead_bytes: 0,
+        };
+        remote.request_ahead(&mut queue);
+        TileDownloads {
+            remote,
+            base,
+            queue: Mutex::new(queue),
+        }
+    }
+
+    pub(crate) fn read(&self, tile: u32, mut arrived: impl FnMut(usize, &[u8])) -> io::Result<()> {
+        let mut arrived = |start: u64, bytes: &[u8]| arrived((start - self.base) as usize, bytes);
+        let RequestedTile {
+            spans,
+            bytes,
+            group,
+        } = self.take(tile)?;
+        crate::reserve_later(bytes).map_err(io::Error::other)?;
+        let pieces = group.pieces.get_or_init(|| {
+            let mut replies = group.replies.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pieces = Pieces::new();
+            self.remote
+                .receive(&mut replies, |start, body| {
+                    pieces.insert(start, body);
+                    Ok(())
+                })
+                .map(|()| pieces)
+                .map_err(|e| e.to_string())
+        });
+        let pieces = pieces
+            .as_ref()
+            .map_err(|why| io::Error::other(why.clone()))?;
+        for span in spans {
+            for missing in self.remote.gaps(span, &mut arrived) {
+                let absent = gaps(pieces_over(pieces, missing.clone()), missing, &mut arrived);
+                if let Some(absent) = absent.first() {
+                    return Err(io::Error::other(format!(
+                        "bytes {}-{} of tile {tile} were not downloaded",
+                        absent.start, absent.end
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&self, tile: u32) -> io::Result<RequestedTile> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !queue.requested.contains_key(&tile) {
+            let at = queue.waiting.iter().position(|next| next.tile == tile);
+            let next = at.and_then(|at| queue.waiting.remove(at));
+            let next = next.ok_or_else(|| invalid(format!("tile {tile} is read twice")))?;
+            self.remote.request_tiles(&mut queue, vec![next]);
+        }
+        let taken = queue.requested.remove(&tile);
+        let taken = taken.ok_or_else(|| invalid(format!("tile {tile} was not requested")))?;
+        queue.ahead_bytes -= taken.bytes;
+        self.remote.request_ahead(&mut queue);
+        Ok(taken)
+    }
+}
+
+impl TileSpans {
+    fn bytes(&self) -> u64 {
+        self.spans.iter().map(|span| span.end - span.start).sum()
+    }
+}
+
+impl Remote {
+    fn request_tiles(&self, queue: &mut TileQueue, tiles: Vec<TileSpans>) {
+        let spans = tiles.iter().flat_map(|next| next.spans.iter().cloned());
+        let missing = spans.flat_map(|span| self.gaps(span, |_, _| {}));
+        let group = Arc::new(TileGroup {
+            replies: Mutex::new(self.send(missing.collect())),
+            pieces: OnceLock::new(),
+        });
+        for next in tiles {
+            let requested = RequestedTile {
+                bytes: next.bytes(),
+                spans: next.spans,
+                group: group.clone(),
+            };
+            queue.ahead_bytes += requested.bytes;
+            queue.requested.insert(next.tile, requested);
+        }
+    }
+
+    fn request_ahead(&self, queue: &mut TileQueue) {
+        let RemoteOptions {
+            ahead_bytes,
+            request_bytes,
+            ..
+        } = self.requests.options;
+        while queue.ahead_bytes < ahead_bytes as u64 && !queue.waiting.is_empty() {
+            let mut group = Vec::new();
+            let mut group_bytes = 0;
+            while let Some(next) = queue.waiting.pop_front() {
+                group_bytes += next.bytes();
+                group.push(next);
+                let following = queue.waiting.front().map_or(0, TileSpans::bytes);
+                if group_bytes + following > request_bytes as u64 {
+                    break;
+                }
+            }
+            self.request_tiles(queue, group);
+        }
     }
 }
 

@@ -15,6 +15,7 @@ use crate::io::source;
 use crate::sched::{self, Scope};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -368,9 +369,32 @@ struct TileBytes<'a> {
     // zeros where nothing was fetched
     fetched: &'a [u8],
     file: Option<&'a [u8]>,
+    downloads: Option<Downloads<'a>>,
 }
 
-type TileRead<'a> = (Tile, &'a [u8]);
+#[derive(Clone, Copy)]
+struct Downloads<'a> {
+    headers: &'a source::Fetch,
+    tiles: &'a source::TileDownloads,
+}
+
+enum TileData<'a> {
+    Shared(&'a [u8]),
+    Downloaded(Vec<u8>),
+}
+
+impl std::ops::Deref for TileData<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            TileData::Shared(bytes) => bytes,
+            TileData::Downloaded(bytes) => bytes,
+        }
+    }
+}
+
+type TileRead<'a> = (Tile, TileData<'a>);
 
 fn read_tile<'a>(
     cs: &Codestream,
@@ -380,34 +404,55 @@ fn read_tile<'a>(
     plan: Option<t2::TilePlan>,
 ) -> Result<TileRead<'a>> {
     let need = |tile: &Tile| wanted(cs, tile, reduce, band);
-    let Some(plan) = plan else {
-        let tile = t2::read_tile_lazy(cs, bytes.fetched, t, reduce, &need)?;
-        return Ok((tile, bytes.fetched));
+    let alone;
+    let (cs, data) = match bytes.downloads {
+        None => (cs, TileData::Shared(bytes.fetched)),
+        Some(Downloads { headers, tiles }) => {
+            alone = cs.tile_alone(t);
+            let mut data = vec![0; alone.codestream.length];
+            let mut put = |start: usize, bytes: &[u8]| {
+                let to = alone.place(start);
+                data[to..to + bytes.len()].copy_from_slice(bytes);
+            };
+            for span in header_spans(cs, t) {
+                put(span.start, &headers.bytes()[span]);
+            }
+            tiles.read(t, &mut put)?;
+            (&alone.codestream, TileData::Downloaded(data))
+        }
     };
-    if let Some(tile) = t2::read_planned_tile(cs, bytes.fetched, t, reduce, &need, plan)? {
-        return Ok((tile, bytes.fetched));
+    let Some(plan) = plan else {
+        let tile = t2::read_tile_lazy(cs, &data, t, reduce, &need)?;
+        return Ok((tile, data));
+    };
+    if let Some(tile) = t2::read_planned_tile(cs, &data, t, reduce, &need, plan)? {
+        return Ok((tile, data));
     }
     let file = bytes
         .file
         .ok_or_else(|| Error::invalid("PLT", format!("packet lengths of tile {t} are wrong")))?;
     let tile = t2::read_tile_lazy(cs, file, t, reduce, &need)?;
-    Ok((tile, file))
+    Ok((tile, TileData::Shared(file)))
 }
 
-fn fetch_tiles(
+fn header_spans(cs: &Codestream, tile: u32) -> impl Iterator<Item = Range<usize>> {
+    let tile_parts = cs.parts(tile).map(|p| p.offset..p.data.start);
+    std::iter::once(0..cs.main_header_end).chain(tile_parts)
+}
+
+struct PlannedTiles {
+    spans: Vec<Vec<Range<usize>>>,
+    plans: TilePlans,
+}
+
+fn plan_tiles(
     cs: &Codestream,
     file: &mut source::Fetch,
     reduce: u32,
     needed: &[(Rect, u32)],
-) -> Result<TilePlans> {
-    let tile_part_headers = needed
-        .iter()
-        .flat_map(|&(_, t)| cs.parts(t).map(|p| p.offset..p.data.start));
-    file.fill(
-        std::iter::once(0..cs.main_header_end)
-            .chain(tile_part_headers)
-            .collect(),
-    )?;
+) -> Result<PlannedTiles> {
+    let headers = needed.iter().flat_map(|&(_, t)| header_spans(cs, t));
+    file.fill(headers.collect())?;
     let (spans, plans): (Vec<_>, Vec<_>) = needed
         .par_iter()
         .map(|&(band, t)| {
@@ -416,16 +461,28 @@ fn fetch_tiles(
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();
-    file.fill(spans.into_iter().flatten().collect())?;
     let tiles = needed.iter().map(|&(_, t)| t);
-    Ok(TilePlans(
-        tiles.zip(plans.into_iter().map(Mutex::new)).collect(),
-    ))
+    let plans = TilePlans(tiles.zip(plans.into_iter().map(Mutex::new)).collect());
+    Ok(PlannedTiles { spans, plans })
+}
+
+fn fetch_tiles(
+    cs: &Codestream,
+    file: &mut source::Fetch,
+    reduce: u32,
+    needed: &[(Rect, u32)],
+) -> Result<TilePlans> {
+    let PlannedTiles { spans, plans } = plan_tiles(cs, file, reduce, needed)?;
+    file.fill(spans.into_iter().flatten().collect())?;
+    Ok(plans)
 }
 
 fn stops_decode(cs: &Codestream, tile: u32, error: &Error) -> bool {
     cs.strict
-        || matches!(error, Error::Unsupported { .. } | Error::Memory { .. })
+        || matches!(
+            error,
+            Error::Unsupported { .. } | Error::Memory { .. } | Error::Io { .. }
+        )
         || t2::main_header_fails(cs, tile)
 }
 
@@ -632,19 +689,31 @@ fn stream_with(
         true => source::Fetch::over(data)?,
         false => None,
     };
+    let mut downloads = None;
     let plans = match &mut file {
         Some(file) => {
             let needed: Vec<(Rect, u32)> = needed
                 .iter()
                 .map(|&(q, t)| (bands[q as usize], t))
                 .collect();
-            fetch_tiles(cs, file, reduce, &needed)?
+            if is_remote {
+                let PlannedTiles { spans, plans } = plan_tiles(cs, file, reduce, &needed)?;
+                let tiles = needed.iter().map(|&(_, t)| t).zip(spans);
+                downloads = source::download_tiles(file, tiles);
+                plans
+            } else {
+                fetch_tiles(cs, file, reduce, &needed)?
+            }
         }
         None => TilePlans::default(),
     };
     let bytes = TileBytes {
         fetched: file.as_ref().map_or(data, source::Fetch::bytes),
         file: (!is_remote).then_some(data),
+        downloads: file
+            .as_ref()
+            .zip(downloads.as_ref())
+            .map(|(headers, tiles)| Downloads { headers, tiles }),
     };
     if by_tile {
         let rows: Vec<Row> = (0..siz.tiles_down())
@@ -1222,7 +1291,7 @@ impl<'r> Tiles<'r, '_> {
             sched::lock(&self.warned).push((t, std::mem::take(&mut tile.warnings)));
         }
         if let Some(pl) = self.planes {
-            let done = Prep::new(cs, data, &tile, self.reduce, pl.specs).and_then(|p| {
+            let done = Prep::new(cs, &data, &tile, self.reduce, pl.specs).and_then(|p| {
                 let area = tile.rect.intersect(&row.band);
                 if self.whole {
                     return p.finish(cs, row.band, pl.specs, pl.rows);
@@ -1252,7 +1321,7 @@ impl<'r> Tiles<'r, '_> {
         }
         let view = sched::lock(&self.lanes[r % self.lanes.len()]).view.clone();
         let (specs, out) = &*view;
-        let done = Prep::new(cs, data, &tile, self.reduce, specs).and_then(|p| {
+        let done = Prep::new(cs, &data, &tile, self.reduce, specs).and_then(|p| {
             let area = tile.rect.intersect(&row.band);
             if let Dst::Planes(rows) = out
                 && self.whole

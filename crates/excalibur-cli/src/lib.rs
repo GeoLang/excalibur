@@ -71,6 +71,7 @@ an http:// or https:// input is read by byte ranges, in builds with the remote f
   --merge-gap N         ranges up to N bytes apart are read as one (default 65536)
   --first-read N        bytes read to find the headers (default 262144)
   --headers-at-once N   most tile headers read ahead of the one in use (default 1000)
+  --ahead-bytes N       bytes requested ahead of the tiles being decoded (default 134217728)
   --tries N             tries of a request that times out or gets a server error (default 4)
   --retry-delay MS      wait before the second try, doubled for each later one (default 200)
   --connect-timeout MS  (default 10000)
@@ -597,6 +598,8 @@ impl Decode {
                 "--first-read" => d.remote.first_read_bytes = value()?.parse()?,
                 #[cfg(feature = "remote")]
                 "--headers-at-once" => d.remote.headers_at_once = value()?.parse()?,
+                #[cfg(feature = "remote")]
+                "--ahead-bytes" => d.remote.ahead_bytes = value()?.parse()?,
                 #[cfg(feature = "remote")]
                 "--tries" => d.remote.tries = value()?.parse()?,
                 #[cfg(feature = "remote")]

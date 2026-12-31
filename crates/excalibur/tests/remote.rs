@@ -1,16 +1,16 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use excalibur::Document;
 use excalibur::api::{Region, View};
 use excalibur::decode::{Component, Image};
 use excalibur::encode::{self, Options, wrap_jp2};
 use excalibur::io::Source;
 use excalibur::io::remote::{Remote, RemoteOptions};
+use excalibur::{Document, Threads, with_threads};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Answer {
@@ -271,9 +271,8 @@ fn picture() -> Image {
     }
 }
 
-#[test]
-fn a_url_decodes_as_its_file() {
-    let views = [
+fn views() -> Vec<View> {
+    vec![
         View::default(),
         View {
             reduce: 2,
@@ -292,7 +291,24 @@ fn a_url_decodes_as_its_file() {
             layers: Some(1),
             ..View::default()
         },
-    ];
+    ]
+}
+
+fn check_url_decodes_as_its_file(bytes: &[u8], case: &str) {
+    let server = serve(bytes.to_vec(), Duration::ZERO, |_, _| Answer::Range);
+    let source = Source::open_remote(&server.url, options()).unwrap();
+    for view in views() {
+        let mut doc = Document::parse_main_header(&source).unwrap();
+        doc.walk_view(&source, &view).unwrap();
+        let expected = Document::parse(bytes).unwrap();
+        let expected = expected.decode_view(bytes, &view).unwrap();
+        let decoded = doc.decode_view(&source, &view).unwrap();
+        assert!(decoded == expected, "{case} {view:?}");
+    }
+}
+
+#[test]
+fn a_url_decodes_as_its_file() {
     let image = picture();
     for (tile_size, tlm, plt, is_boxed) in [
         (Some((64, 64)), true, true, true),
@@ -312,16 +328,57 @@ fn a_url_decodes_as_its_file() {
         if is_boxed {
             bytes = wrap_jp2(&image, &bytes, &options).unwrap();
         }
-        let server = serve(bytes.clone(), Duration::ZERO, |_, _| Answer::Range);
-        let source = Source::open_remote(&server.url, self::options()).unwrap();
-        for view in &views {
-            let mut doc = Document::parse_main_header(&source).unwrap();
-            doc.walk_view(&source, view).unwrap();
-            let expected = Document::parse(&bytes).unwrap();
-            let expected = expected.decode_view(&bytes, view).unwrap();
-            let decoded = doc.decode_view(&source, view).unwrap();
-            assert!(decoded == expected, "{tile_size:?} {tlm} {plt} {view:?}");
-        }
+        let case = format!("{tile_size:?} {tlm} {plt}");
+        check_url_decodes_as_its_file(&bytes, &case);
+    }
+}
+
+#[test]
+fn urls_of_every_packet_header_layout_decode_as_their_files() {
+    let image = picture();
+    let split = Options {
+        tile_size: Some((128, 128)),
+        tlm: true,
+        layers: vec![encode::Layer::Ratio(8.0), encode::Layer::Ratio(2.0)],
+        reversible: false,
+        tile_parts: Some(encode::TilePartSplit::Resolution),
+        ..Options::default()
+    };
+    let layouts = [
+        ("tile-parts", split.clone()),
+        (
+            "interleaved tile-parts with PLT",
+            Options {
+                interleave: true,
+                plt: true,
+                ..split.clone()
+            },
+        ),
+        (
+            "PLM",
+            Options {
+                plm: true,
+                ..split.clone()
+            },
+        ),
+        (
+            "PPM",
+            Options {
+                packed: Some(encode::Packed::Main),
+                ..split.clone()
+            },
+        ),
+        (
+            "PPT",
+            Options {
+                packed: Some(encode::Packed::Tile),
+                ..split
+            },
+        ),
+    ];
+    for (case, options) in layouts {
+        let bytes = encode::encode(&image, &options).unwrap();
+        check_url_decodes_as_its_file(&bytes, case);
     }
 }
 
@@ -424,4 +481,113 @@ fn a_download_stops_after_the_last_tile_of_the_view() {
     };
     let (asked, file_bytes) = bytes_asked_without_a_tlm(&view);
     assert!(asked < file_bytes / 4, "{asked} of {file_bytes}");
+}
+
+#[test]
+fn tiles_past_the_limit_of_bytes_ahead_are_still_decoded() {
+    let options = Options {
+        tile_size: Some((64, 64)),
+        tlm: true,
+        ..Options::default()
+    };
+    let bytes = encode::encode(&picture(), &options).unwrap();
+    let expected = Document::parse(&bytes).unwrap();
+    let expected = expected.decode_view(&bytes, &View::default()).unwrap();
+    for ahead_bytes in [0, 1, 20_000] {
+        let server = serve(bytes.clone(), Duration::from_millis(1), |_, _| {
+            Answer::Range
+        });
+        let remote_options = RemoteOptions {
+            ahead_bytes,
+            ..self::options()
+        };
+        let source = Source::open_remote(&server.url, remote_options).unwrap();
+        for threads in [Threads::Serial, Threads::Count(4)] {
+            let decoded = with_threads(threads, || {
+                let mut doc = Document::parse_main_header(&source).unwrap();
+                doc.walk_view(&source, &View::default()).unwrap();
+                doc.decode_view(&source, &View::default()).unwrap()
+            });
+            assert!(decoded == expected, "{ahead_bytes} bytes ahead");
+        }
+    }
+}
+
+#[test]
+fn a_tile_that_cannot_be_downloaded_fails_the_decode() {
+    let options = Options {
+        tile_size: Some((64, 64)),
+        tlm: true,
+        ..Options::default()
+    };
+    let bytes = encode::encode(&picture(), &options).unwrap();
+    let last_tile = bytes.len() - 1000;
+    let is_down = Arc::new(AtomicBool::new(false));
+    let is_down_now = is_down.clone();
+    let server = serve(bytes, Duration::ZERO, move |_, request| {
+        match request.span.end > last_tile && is_down_now.load(SeqCst) {
+            true => Answer::Status(500),
+            false => Answer::Range,
+        }
+    });
+    let source = Source::open_remote(&server.url, self::options()).unwrap();
+    let mut doc = Document::parse_main_header(&source).unwrap();
+    doc.walk_view(&source, &View::default()).unwrap();
+    is_down.store(true, SeqCst);
+    let error = doc.decode_view(&source, &View::default()).unwrap_err();
+    assert!(error.to_string().contains("500"), "{error}");
+}
+
+#[test]
+fn small_tiles_share_requests() {
+    let options = Options {
+        tile_size: Some((32, 32)),
+        tlm: true,
+        ..Options::default()
+    };
+    let bytes = encode::encode(&picture(), &options).unwrap();
+    let expected = Document::parse(&bytes).unwrap();
+    let expected = expected.decode_view(&bytes, &View::default()).unwrap();
+    let server = serve(bytes, Duration::ZERO, |_, _| Answer::Range);
+    let source = Source::open_remote(&server.url, self::options()).unwrap();
+    let mut doc = Document::parse_main_header(&source).unwrap();
+    doc.walk_view(&source, &View::default()).unwrap();
+    assert!(doc.decode_view(&source, &View::default()).unwrap() == expected);
+    let requests = server.asked.lock().unwrap().len();
+    let tiles = doc.codestream.siz.tile_count() as usize;
+    assert!(
+        requests < tiles / 10,
+        "{requests} requests for {tiles} tiles"
+    );
+}
+
+#[test]
+fn tile_headers_are_downloaded_once() {
+    let options = Options {
+        tile_size: Some((128, 128)),
+        tlm: true,
+        plt: true,
+        ..Options::default()
+    };
+    let bytes = encode::encode(&picture(), &options).unwrap();
+    let server = serve(bytes.clone(), Duration::ZERO, |_, _| Answer::Range);
+    let remote_options = RemoteOptions {
+        first_read_bytes: 2048,
+        merge_gap_bytes: 0,
+        ..self::options()
+    };
+    let source = Source::open_remote(&server.url, remote_options).unwrap();
+    let mut doc = Document::parse_main_header(&source).unwrap();
+    doc.walk_view(&source, &View::default()).unwrap();
+    doc.decode_view(&source, &View::default()).unwrap();
+    let mut times_asked = vec![0; bytes.len()];
+    for span in server.asked.lock().unwrap().iter() {
+        times_asked[span.start..span.end.min(bytes.len())]
+            .iter_mut()
+            .for_each(|times| *times += 1);
+    }
+    for part in &doc.codestream.tile_parts[1..] {
+        let header = &times_asked[part.offset..part.data.start];
+        assert!(header.iter().all(|&times| times == 1), "tile {}", part.tile);
+    }
 }

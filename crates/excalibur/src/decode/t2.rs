@@ -820,7 +820,7 @@ fn plt_lengths(cs: &Codestream, data: &[u8], parts: &[&TilePart]) -> Option<Vec<
             return None;
         }
         let bytes: Vec<u8> = if plt.is_empty() {
-            let i = cs.tile_parts.iter().position(|q| q.offset == p.offset)?;
+            let i = cs.tile_parts.iter().position(|q| std::ptr::eq(q, *p))?;
             plm.get(i)?.clone()
         } else {
             plt.iter()

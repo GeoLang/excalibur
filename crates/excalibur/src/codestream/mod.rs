@@ -71,6 +71,24 @@ pub struct Codestream {
     walk: SotWalk,
 }
 
+struct Move {
+    from: Range<usize>,
+    to: usize,
+}
+
+pub(crate) struct TileAlone {
+    pub(crate) codestream: Codestream,
+    moves: Vec<Move>,
+}
+
+impl TileAlone {
+    pub(crate) fn place(&self, start: usize) -> usize {
+        let moved = self.moves.iter().find(|m| m.from.contains(&start));
+        let moved = moved.expect("only bytes of the main header and of this tile are placed");
+        start - moved.from.start + moved.to
+    }
+}
+
 struct Segment<'a> {
     marker: u16,
     offset: usize,
@@ -306,7 +324,6 @@ impl PartialEq for SotWalk {
 struct HeaderReads<'d> {
     data: &'d [u8],
     origin: Option<(Origin, u64)>,
-    ahead: BTreeMap<usize, Vec<u8>>,
     #[cfg(feature = "remote")]
     download: Option<Download>,
     held: Vec<u8>,
@@ -320,7 +337,6 @@ impl<'d> HeaderReads<'d> {
             data,
             // linux reads megabytes around each page fault in a cold mapped file
             origin: source::origin_of(data),
-            ahead: BTreeMap::new(),
             #[cfg(feature = "remote")]
             download: None,
             held: Vec::new(),
@@ -337,20 +353,15 @@ impl<'d> HeaderReads<'d> {
     }
 
     #[cfg(feature = "remote")]
-    fn read_ahead(&mut self, starts: impl Iterator<Item = usize>) -> Result<()> {
+    fn read_ahead(&self, starts: impl Iterator<Item = usize>) -> Result<()> {
         let Some((Origin::Remote(remote), base)) = &self.origin else {
             return Ok(());
         };
         let (bytes, end) = (2 * self.header_read_bytes(), self.data.len());
-        self.ahead.clear();
         let spans = starts
             .map(|start| base + start.min(end) as u64..base + (start + bytes).min(end) as u64)
             .collect();
-        remote.read(spans, |start, bytes| {
-            self.ahead.insert((start - base) as usize, bytes.to_vec());
-            Ok(())
-        })?;
-        Ok(())
+        Ok(remote.keep(spans)?)
     }
 
     fn bytes(&mut self, start: usize, len: usize) -> Result<&[u8]> {
@@ -358,11 +369,6 @@ impl<'d> HeaderReads<'d> {
         let Some((origin, base)) = &self.origin else {
             return Ok(&self.data[start..start + len]);
         };
-        if let Some((from, bytes)) = self.ahead.range(..=start).next_back()
-            && let Some(bytes) = bytes.get(start - from..start - from + len)
-        {
-            return Ok(bytes);
-        }
         let held = start >= self.held_start && start + len <= self.held_start + self.held.len();
         if !held {
             let counts = &self.counts;
@@ -409,7 +415,7 @@ struct TlmHeaders {
 
 #[cfg(feature = "remote")]
 impl TlmHeaders {
-    fn read_from(&mut self, offset: usize, reads: &mut HeaderReads) -> Result<()> {
+    fn read_from(&mut self, offset: usize, reads: &HeaderReads) -> Result<()> {
         let is_length_known = reads.counts.parts > 0;
         if !is_length_known || self.last_read.is_some_and(|last| offset <= last) {
             return Ok(());
@@ -758,7 +764,7 @@ impl Codestream {
         }
         while offset < data.len() {
             #[cfg(feature = "remote")]
-            tlm_headers.read_from(offset, &mut reads)?;
+            tlm_headers.read_from(offset, &reads)?;
             let head = reads.bytes(offset, reads.header_read_bytes())?;
             let marker = head.get(..2).map(|m| u16::from_be_bytes([m[0], m[1]]));
             let tile = head.get(4..6).map(|t| u16::from_be_bytes([t[0], t[1]]));
@@ -922,6 +928,54 @@ impl Codestream {
         self.part_indices(tile)
             .into_iter()
             .map(|i| &self.tile_parts[i])
+    }
+
+    pub(crate) fn tile_alone(&self, tile: u32) -> TileAlone {
+        // PPM and PLM list packets by the order of all tile-parts in the file
+        let needs_every_part = !self.ppm.is_empty() || !self.plm.is_empty();
+        let mut alone = Codestream {
+            siz: self.siz.clone(),
+            cap: self.cap.clone(),
+            main: self.main.clone(),
+            tlm: Vec::new(),
+            plm: self.plm.clone(),
+            ppm: self.ppm.clone(),
+            crg: self.crg.clone(),
+            tile_parts: Vec::new(),
+            warnings: Vec::new(),
+            by_tile: Vec::new(),
+            walk: self.walk.clone(),
+            ..*self
+        };
+        let mut moves = vec![Move {
+            from: 0..self.main_header_end,
+            to: 0,
+        }];
+        let mut length = self.main_header_end;
+        let parts: Vec<&TilePart> = match needs_every_part {
+            true => self.tile_parts.iter().collect(),
+            false => self.parts(tile).collect(),
+        };
+        for part in parts {
+            let mut part = part.clone();
+            if u32::from(part.tile) == tile {
+                let (from, to) = (part.offset..part.data.end, length);
+                length += from.len();
+                let moved = |r: &Range<usize>| r.start - from.start + to..r.end - from.start + to;
+                part.data = moved(&part.data);
+                for (_, range) in part.ppt.iter_mut().chain(&mut part.plt) {
+                    *range = moved(range);
+                }
+                part.offset = to;
+                moves.push(Move { from, to });
+            }
+            alone.push_part(part);
+        }
+        alone.length = length;
+        TileAlone {
+            codestream: alone,
+            moves,
+        }
     }
 
     fn read_tile_part(
