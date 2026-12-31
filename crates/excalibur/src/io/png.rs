@@ -1,4 +1,4 @@
-use super::{Metadata, Palette, Raster, Samples, samples};
+use super::{Metadata, Palette, Raster, Samples, samples, stored};
 use crate::decode::{Component, Image};
 use crate::error::{Error, Result};
 use crate::jp2::Resolution;
@@ -405,6 +405,12 @@ pub fn read(data: &[u8]) -> Result<Raster> {
         .filter(|_| matches!(ct, 0 | 2))
         .map(|trns| transparent_colour(trns, channels, depth))
         .transpose()?;
+    stored(
+        samples(&[width, height, channels, depth]) / 8,
+        &idat,
+        super::tiff::DEFLATE_RATIO,
+        "PNG image data",
+    )?;
     let planes_kept = channels + usize::from(transparent.is_some());
     crate::reserve(samples(&[width, height, planes_kept, 4]))?;
     let passes: &[(usize, usize, usize, usize)] = if interlace == 1 {

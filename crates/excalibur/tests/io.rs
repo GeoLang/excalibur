@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use excalibur::Document;
 use excalibur::api::{Region, View};
 use excalibur::codestream::Progression;
 use excalibur::decode::{Component, Image};
@@ -9,6 +8,7 @@ use excalibur::encode::{self, Options};
 use excalibur::io::exif::Exif;
 use excalibur::io::{self, Metadata, Raster, Samples, Scale, Tag, WriteOptions};
 use excalibur::jp2::Resolution;
+use excalibur::{Document, Error};
 
 fn dir() -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("io");
@@ -343,6 +343,17 @@ fn png_round_trips() {
         let out = excalibur::output::png(&doc.render(&jp2).unwrap().image).unwrap();
         assert!(out == bytes, "PNG file content after JP2 round trip");
     }
+}
+
+#[test]
+fn a_png_size_past_its_data_is_refused_before_memory_is_reserved() {
+    let mut png = io::png::write(&ints(1, 1, false, 8, false).image).unwrap();
+    let largest_side = i32::MAX.to_be_bytes();
+    // PNG: the width is at byte 16 and the height at byte 20
+    png[16..20].copy_from_slice(&largest_side);
+    png[20..24].copy_from_slice(&largest_side);
+    let error = io::png::read(&png).unwrap_err();
+    assert!(matches!(error, Error::Truncated { .. }), "{error}");
 }
 
 fn with_transparent_colour(png: &[u8], samples: &[u16]) -> Vec<u8> {

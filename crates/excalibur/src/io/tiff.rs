@@ -305,6 +305,9 @@ fn packbits(src: &[u8], limit: usize) -> Vec<u8> {
     out
 }
 
+// deflate codes at most 258 bytes in 2 bits
+pub(super) const DEFLATE_RATIO: u64 = 1032;
+
 pub(crate) fn inflate(src: &[u8], limit: usize) -> Result<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(src, limit)
         .map_err(|e| Error::invalid("Deflate data", format!("{:?}", e.status)))
@@ -424,7 +427,7 @@ impl Plan {
         let ratio = match self.compression {
             1 => 1,
             32773 => 64,
-            8 | 32946 => 1032,
+            8 | 32946 => DEFLATE_RATIO,
             _ => 4096,
         };
         stored(
