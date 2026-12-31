@@ -639,7 +639,10 @@ impl Document {
 
     pub fn truncated(&self, file: &[u8], bytes: usize) -> Result<Document> {
         let data = self.codestream_bytes(file);
-        let cut = data[..bytes.min(data.len())].to_vec();
+        let data = &data[..bytes.min(data.len())];
+        let whole = io::source::whole_if_remote(data)?;
+        let data = whole.as_ref().map_or(data, |whole| whole.bytes());
+        let cut = data.to_vec();
         Ok(Document {
             jp2: self.jp2.clone(),
             codestream: Codestream::parse(&cut)?,

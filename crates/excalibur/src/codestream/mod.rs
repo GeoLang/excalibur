@@ -5,11 +5,12 @@ pub mod part2;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use std::fs::File;
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
-use crate::io::source;
+#[cfg(feature = "remote")]
+use crate::io::remote::Download;
+use crate::io::source::{self, Origin};
 use crate::reader::Reader;
 pub use params::*;
 pub use part2::Part2;
@@ -304,7 +305,10 @@ impl PartialEq for SotWalk {
 
 struct HeaderReads<'d> {
     data: &'d [u8],
-    file: Option<(File, u64)>,
+    origin: Option<(Origin, u64)>,
+    ahead: BTreeMap<usize, Vec<u8>>,
+    #[cfg(feature = "remote")]
+    download: Option<Download>,
     held: Vec<u8>,
     held_start: usize,
     counts: ReadCounts,
@@ -315,7 +319,10 @@ impl<'d> HeaderReads<'d> {
         HeaderReads {
             data,
             // linux reads megabytes around each page fault in a cold mapped file
-            file: source::mapped_file(data),
+            origin: source::origin_of(data),
+            ahead: BTreeMap::new(),
+            #[cfg(feature = "remote")]
+            download: None,
             held: Vec::new(),
             held_start: 0,
             counts,
@@ -329,11 +336,33 @@ impl<'d> HeaderReads<'d> {
         }
     }
 
+    #[cfg(feature = "remote")]
+    fn read_ahead(&mut self, starts: impl Iterator<Item = usize>) -> Result<()> {
+        let Some((Origin::Remote(remote), base)) = &self.origin else {
+            return Ok(());
+        };
+        let (bytes, end) = (2 * self.header_read_bytes(), self.data.len());
+        self.ahead.clear();
+        let spans = starts
+            .map(|start| base + start.min(end) as u64..base + (start + bytes).min(end) as u64)
+            .collect();
+        remote.read(spans, |start, bytes| {
+            self.ahead.insert((start - base) as usize, bytes.to_vec());
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     fn bytes(&mut self, start: usize, len: usize) -> Result<&[u8]> {
         let len = len.min(self.data.len().saturating_sub(start));
-        let Some((file, base)) = &self.file else {
+        let Some((origin, base)) = &self.origin else {
             return Ok(&self.data[start..start + len]);
         };
+        if let Some((from, bytes)) = self.ahead.range(..=start).next_back()
+            && let Some(bytes) = bytes.get(start - from..start - from + len)
+        {
+            return Ok(bytes);
+        }
         let held = start >= self.held_start && start + len <= self.held_start + self.held.len();
         if !held {
             let counts = &self.counts;
@@ -343,13 +372,18 @@ impl<'d> HeaderReads<'d> {
             let slow = counts.consecutive_slow_reads >= SLOW_READS_BEFORE_WINDOWS;
             let window = short_parts && slow && len <= window_len;
             self.held.resize(if window { window_len } else { len }, 0);
+            #[cfg(feature = "remote")]
+            if let (Origin::Remote(remote), Some(download)) = (origin, &mut self.download) {
+                let from = base + start as u64;
+                remote.wait_for(from..from + self.held.len() as u64, download)?;
+            }
             let counts = &mut self.counts;
             let timed = !window
                 && (counts.consecutive_slow_reads > 0
                     || counts.reads.is_multiple_of(CACHED_READS_PER_TIMING));
             counts.reads += 1;
             let started = timed.then(Instant::now);
-            source::read_exact_at(file, &mut self.held, base + start as u64)?;
+            origin.read_exact_at(&mut self.held, base + start as u64)?;
             self.held_start = start;
             if let Some(started) = started {
                 let slow_read = started.elapsed() > SLOW_READ;
@@ -362,6 +396,31 @@ impl<'d> HeaderReads<'d> {
         }
         let from = start - self.held_start;
         Ok(&self.held[from..from + len])
+    }
+}
+
+#[cfg(feature = "remote")]
+#[derive(Default)]
+struct TlmHeaders {
+    starts: Vec<usize>,
+    at_once: usize,
+    last_read: Option<usize>,
+}
+
+#[cfg(feature = "remote")]
+impl TlmHeaders {
+    fn read_from(&mut self, offset: usize, reads: &mut HeaderReads) -> Result<()> {
+        let is_length_known = reads.counts.parts > 0;
+        if !is_length_known || self.last_read.is_some_and(|last| offset <= last) {
+            return Ok(());
+        }
+        let Ok(at) = self.starts.binary_search(&offset) else {
+            return Ok(());
+        };
+        let next = &self.starts[at..];
+        let next = &next[..next.len().min(self.at_once)];
+        self.last_read = next.last().copied();
+        reads.read_ahead(next.iter().copied())
     }
 }
 
@@ -555,24 +614,34 @@ impl Codestream {
         }
     }
 
-    fn tile_parts_from_tlm(&self, data: &[u8], tiles: &[u32]) -> Result<Vec<TilePart>> {
+    fn tlm_ranges(&self) -> Result<Vec<(u32, Range<usize>)>> {
         let mut segments: Vec<_> = self.tlm.iter().collect();
         segments.sort_by_key(|(index, _)| *index);
         if segments.windows(2).any(|s| s[0].0 == s[1].0) {
             return Err(Error::invalid("TLM", "an index appears twice"));
         }
+        let mut end = self.main_header_end;
+        let entries = segments.into_iter().flat_map(|(_, e)| e).enumerate();
+        Ok(entries
+            .map(|(i, entry)| {
+                let start = end;
+                end = start.saturating_add(entry.length as usize);
+                (entry.tile.map_or(i as u32, u32::from), start..end)
+            })
+            .collect())
+    }
+
+    fn tile_parts_from_tlm(&self, data: &[u8], tiles: &[u32]) -> Result<Vec<TilePart>> {
         let mut wanted: BTreeMap<u32, Vec<Range<usize>>> = tiles
             .iter()
             .filter(|&&t| !self.tile_walked(t))
             .map(|&t| (t, Vec::new()))
             .collect();
-        let mut end = self.walk.next_sot;
-        for (i, entry) in segments.into_iter().flat_map(|(_, e)| e).enumerate() {
-            let start = end;
-            end = start.saturating_add(entry.length as usize);
-            let tile = entry.tile.map_or(i as u32, u32::from);
+        let mut end = self.main_header_end;
+        for (tile, range) in self.tlm_ranges()? {
+            end = range.end;
             if let Some(ranges) = wanted.get_mut(&tile) {
-                ranges.push(start..end);
+                ranges.push(range);
             }
         }
         let mut reads = HeaderReads::new(data, self.walk.counts);
@@ -582,6 +651,8 @@ impl Codestream {
                 format!("tile-parts end at {end} of {} bytes", data.len()),
             ));
         }
+        #[cfg(feature = "remote")]
+        reads.read_ahead(wanted.values().flatten().map(|range| range.start))?;
         let tile_count = self.siz.tile_count();
         let mut parts = Vec::new();
         for (tile, ranges) in wanted {
@@ -651,6 +722,24 @@ impl Codestream {
         })
     }
 
+    #[cfg(feature = "remote")]
+    fn tlm_headers(&self, reads: &HeaderReads) -> TlmHeaders {
+        const EOC_BYTES: usize = 2;
+        let Some((Origin::Remote(remote), _)) = &reads.origin else {
+            return TlmHeaders::default();
+        };
+        let ranges = self.tlm_ranges().unwrap_or_default();
+        let end = ranges.last().map_or(0, |(_, range)| range.end);
+        if end != reads.data.len() && end.saturating_add(EOC_BYTES) != reads.data.len() {
+            return TlmHeaders::default();
+        }
+        TlmHeaders {
+            starts: ranges.into_iter().map(|(_, range)| range.start).collect(),
+            at_once: remote.headers_at_once(),
+            last_read: None,
+        }
+    }
+
     fn walk_until(&mut self, data: &[u8], mut done: impl FnMut(&Codestream) -> bool) -> Result<()> {
         if self.walk.finished {
             return Ok(());
@@ -659,7 +748,17 @@ impl Codestream {
         let ends_with_eoc = self.walk.ends_with_eoc;
         let mut reads = HeaderReads::new(data, self.walk.counts);
         let mut offset = self.walk.next_sot;
+        #[cfg(feature = "remote")]
+        let mut tlm_headers = self.tlm_headers(&reads);
+        #[cfg(feature = "remote")]
+        if let Some((Origin::Remote(remote), base)) = &reads.origin
+            && tlm_headers.starts.is_empty()
+        {
+            reads.download = Some(remote.download_from(base + offset as u64));
+        }
         while offset < data.len() {
+            #[cfg(feature = "remote")]
+            tlm_headers.read_from(offset, &mut reads)?;
             let head = reads.bytes(offset, reads.header_read_bytes())?;
             let marker = head.get(..2).map(|m| u16::from_be_bytes([m[0], m[1]]));
             let tile = head.get(4..6).map(|t| u16::from_be_bytes([t[0], t[1]]));
@@ -714,13 +813,22 @@ impl Codestream {
                     if marker == Some(markers::SOT) {
                         self.walk.damaged_tiles.extend(tile);
                     }
-                    let Some(sot) = next_sot(data, offset + 2) else {
+                    let whole = source::whole_if_remote(data)?;
+                    let bytes = whole.as_ref().map_or(data, |whole| whole.bytes());
+                    let Some(sot) = next_sot(bytes, offset + 2) else {
                         offset = data.len();
                         break;
                     };
                     offset = sot;
                 }
             }
+        }
+        #[cfg(feature = "remote")]
+        if let (Some((Origin::Remote(remote), base)), Some(download)) =
+            (&reads.origin, &mut reads.download)
+        {
+            let walked = base + self.walk.next_sot as u64..base + offset as u64;
+            remote.wait_for(walked, download)?;
         }
         self.walk.next_sot = offset;
         self.walk.counts = reads.counts;
@@ -1049,7 +1157,7 @@ mod tests {
             ..ReadCounts::default()
         };
         let mut reads = HeaderReads::new(&source, counts);
-        assert!(reads.file.is_some());
+        assert!(reads.origin.is_some());
         let ends = [WINDOW_BYTES - 6, WINDOW_BYTES + 100, 3 * WINDOW_BYTES + 90];
         for (start, len) in [
             (10, 12),

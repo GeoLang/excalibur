@@ -6,6 +6,8 @@ pub mod pgx;
 pub mod png;
 pub mod pnm;
 pub mod raw;
+#[cfg(feature = "remote")]
+pub mod remote;
 pub mod rows;
 pub mod scale;
 pub(crate) mod source;

@@ -65,6 +65,17 @@ const DECODE: &str = "decode options:
                         bits (5 for half floats, 8 for single), written as floats
   --packed              TIFF integers of 1-7 or 9-15 bits stored packed at their own depth
   --deflate --bigtiff --strict --quiet --threads N --memory MiB
+an http:// or https:// input is read by byte ranges, in builds with the remote feature:
+  --requests N          most requests at once (default 30)
+  --request-bytes N     longest byte range of one request (default 8388608)
+  --merge-gap N         ranges up to N bytes apart are read as one (default 65536)
+  --first-read N        bytes read to find the headers (default 262144)
+  --headers-at-once N   most tile headers read ahead of the one in use (default 1000)
+  --tries N             tries of a request that times out or gets a server error (default 4)
+  --retry-delay MS      wait before the second try, doubled for each later one (default 200)
+  --connect-timeout MS  (default 10000)
+  --read-timeout MS     longest wait for more bytes (default 30000)
+  --header 'NAME: VALUE'  send this header with every request (repeatable)
 ";
 const INPUTS: &str = "encode inputs: TIFF, BigTIFF, PNG, JPEG, BMP, PAM, PFM, PBM, PGM, PPM, PGX, YUV or raw; several, separated by commas,
   are joined into one image in order
@@ -472,6 +483,8 @@ struct Decode {
     tolerance: f32,
     bare: bool,
     write: io::WriteOptions,
+    #[cfg(feature = "remote")]
+    remote: io::remote::RemoteOptions,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -574,6 +587,32 @@ impl Decode {
                 "--raw" => d.raw = Some(io::raw::Layout::parse(value()?)?),
                 "--quiet" => QUIET.store(true, Ordering::Relaxed),
                 "--no-metadata" => d.bare = true,
+                #[cfg(feature = "remote")]
+                "--requests" => d.remote.concurrent_requests = value()?.parse()?,
+                #[cfg(feature = "remote")]
+                "--request-bytes" => d.remote.request_bytes = value()?.parse()?,
+                #[cfg(feature = "remote")]
+                "--merge-gap" => d.remote.merge_gap_bytes = value()?.parse()?,
+                #[cfg(feature = "remote")]
+                "--first-read" => d.remote.first_read_bytes = value()?.parse()?,
+                #[cfg(feature = "remote")]
+                "--headers-at-once" => d.remote.headers_at_once = value()?.parse()?,
+                #[cfg(feature = "remote")]
+                "--tries" => d.remote.tries = value()?.parse()?,
+                #[cfg(feature = "remote")]
+                "--retry-delay" => d.remote.retry_delay = milliseconds(value()?)?,
+                #[cfg(feature = "remote")]
+                "--connect-timeout" => d.remote.connect_timeout = milliseconds(value()?)?,
+                #[cfg(feature = "remote")]
+                "--read-timeout" => d.remote.read_timeout = milliseconds(value()?)?,
+                #[cfg(feature = "remote")]
+                "--header" => {
+                    let header = value()?
+                        .split_once(':')
+                        .ok_or("--header needs NAME: VALUE")?;
+                    let header = (header.0.trim().into(), header.1.trim().into());
+                    d.remote.headers.push(header);
+                }
                 f => return Err(format!("unknown option {f}").into()),
             }
         }
@@ -617,8 +656,26 @@ fn decode(input: &str, output: &str, args: &[&str]) -> Result<(), Box<dyn std::e
     decode_file(input, output, &Decode::parse(args)?)
 }
 
+#[cfg(feature = "remote")]
+fn milliseconds(v: &str) -> Result<std::time::Duration, std::num::ParseIntError> {
+    v.parse().map(std::time::Duration::from_millis)
+}
+
+fn open(input: &str, d: &Decode) -> Result<io::Source, Box<dyn std::error::Error>> {
+    if !input.starts_with("http://") && !input.starts_with("https://") {
+        return Ok(io::Source::open(input)?);
+    }
+    if d.index.is_some() || d.block_stats.is_some() || d.stats {
+        return Err("--index, --block-stats and --stats need a local file".into());
+    }
+    #[cfg(feature = "remote")]
+    return Ok(io::Source::open_remote(input, d.remote.clone())?);
+    #[cfg(not(feature = "remote"))]
+    Err("this build reads no urls, build it with --features remote".into())
+}
+
 fn decode_file(input: &str, output: &str, d: &Decode) -> Result<(), Box<dyn std::error::Error>> {
-    let data = io::Source::open(input)?;
+    let data = open(input, d)?;
     if let Some(path) = &d.index {
         write_index(path, &data)?;
     }

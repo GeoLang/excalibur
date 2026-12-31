@@ -367,7 +367,7 @@ impl TilePlans {
 struct TileBytes<'a> {
     // zeros where nothing was fetched
     fetched: &'a [u8],
-    file: &'a [u8],
+    file: Option<&'a [u8]>,
 }
 
 type TileRead<'a> = (Tile, &'a [u8]);
@@ -387,8 +387,11 @@ fn read_tile<'a>(
     if let Some(tile) = t2::read_planned_tile(cs, bytes.fetched, t, reduce, &need, plan)? {
         return Ok((tile, bytes.fetched));
     }
-    let tile = t2::read_tile_lazy(cs, bytes.file, t, reduce, &need)?;
-    Ok((tile, bytes.file))
+    let file = bytes
+        .file
+        .ok_or_else(|| Error::invalid("PLT", format!("packet lengths of tile {t} are wrong")))?;
+    let tile = t2::read_tile_lazy(cs, file, t, reduce, &need)?;
+    Ok((tile, file))
 }
 
 fn fetch_tiles(
@@ -563,7 +566,9 @@ fn stream_with(
     let part_bytes: usize = parts().map(|part| part.data.len()).sum();
     let has_large_parts = part_bytes >= LEAST_PART_TO_PICK_BYTES * parts().count();
     let picks_bytes = reduce >= LEAST_REDUCE_TO_PICK_BYTES && has_large_parts;
-    let fetches_bytes = fetches_bytes && (picks_bytes || area != geom::image_rect(siz));
+    let is_remote = source::is_remote(data);
+    let fetches_bytes =
+        is_remote || fetches_bytes && (picks_bytes || area != geom::image_rect(siz));
     // A lone thread gains nothing from reading the next row of tiles while this one is
     // decoded, and would hold the tables and the bytes of both.
     let lone = rayon::current_num_threads() == 1;
@@ -621,7 +626,8 @@ fn stream_with(
     // decoded each over the part it owns.
     let overlap = siz.overlap.is_some();
     let by_tile = !lone && enough && fits && open >= 2 && !overlap;
-    let tiles_fetch = by_tile && fetches_bytes && count >= FETCHING_TILES_PER_THREAD * threads;
+    let tiles_fetch =
+        by_tile && fetches_bytes && !is_remote && count >= FETCHING_TILES_PER_THREAD * threads;
     let mut file = match fetches_bytes && !tiles_fetch {
         true => source::Fetch::over(data)?,
         false => None,
@@ -638,7 +644,7 @@ fn stream_with(
     };
     let bytes = TileBytes {
         fetched: file.as_ref().map_or(data, source::Fetch::bytes),
-        file: data,
+        file: (!is_remote).then_some(data),
     };
     if by_tile {
         let rows: Vec<Row> = (0..siz.tiles_down())
@@ -1171,7 +1177,7 @@ impl<'r> Tiles<'r, '_> {
         let pooled = sched::lock(&self.buffers).pop();
         let buffer = match pooled {
             Some(buffer) => Ok(Some(buffer)),
-            None => source::Fetch::over(self.bytes.file),
+            None => self.bytes.file.map_or(Ok(None), source::Fetch::over),
         };
         let mut buffer = match buffer {
             Ok(Some(buffer)) => buffer,

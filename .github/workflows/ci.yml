@@ -32,7 +32,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p excalibur --features gpu --all-targets -- -D warnings
+      - run: cargo clippy --workspace --features excalibur-cli/remote --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test -p excalibur --features remote --test remote
       - run: cargo test --workspace --release -- --include-ignored
 
   wasm:

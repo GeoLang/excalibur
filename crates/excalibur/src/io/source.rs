@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::{Arc, RwLock};
 
+#[cfg(feature = "remote")]
+use super::remote::{self, Remote, RemoteOptions};
+
 #[derive(Debug)]
 pub struct Source {
     repr: Repr,
@@ -23,12 +26,42 @@ enum Repr {
 
 const CHUNK: usize = 1 << 20;
 
+#[derive(Debug)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) enum Origin {
+    File(File),
+    #[cfg(feature = "remote")]
+    Remote(Arc<Remote>),
+}
+
+impl Origin {
+    #[cfg(not(target_family = "wasm"))]
+    fn try_clone(&self) -> Option<Origin> {
+        match self {
+            Origin::File(file) => file.try_clone().ok().map(Origin::File),
+            #[cfg(feature = "remote")]
+            Origin::Remote(remote) => Some(Origin::Remote(remote.clone())),
+        }
+    }
+
+    pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        match self {
+            Origin::File(file) => read_exact_at(file, buf, offset),
+            #[cfg(feature = "remote")]
+            Origin::Remote(remote) => remote.read_into(buf, offset, std::iter::once(0..buf.len())),
+        }
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        !matches!(self, Origin::File(_))
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct Map {
     map: memmap2::Mmap,
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-    file: File,
+    origin: Origin,
     held: Box<[AtomicU32]>,
     #[cfg_attr(not(unix), allow(dead_code))]
     is_read_ahead_off: AtomicBool,
@@ -49,7 +82,7 @@ impl Map {
     }
 
     fn forget(&self, from: usize, len: usize) {
-        if len == 0 {
+        if len == 0 || self.origin.is_remote() {
             return;
         }
         // Advice to drop pages of a file leaves them counted to the process on macOS; the
@@ -57,6 +90,9 @@ impl Map {
         #[cfg(target_vendor = "apple")]
         {
             use std::os::fd::AsRawFd;
+            let Origin::File(file) = &self.origin else {
+                return;
+            };
             // SAFETY: the range lies inside the mapping, starts on a page, and is mapped again
             // read-only and shared from the same place in the same file, so every read of it
             // sees the bytes it saw before.
@@ -66,7 +102,7 @@ impl Map {
                     len,
                     libc::PROT_READ,
                     libc::MAP_SHARED | libc::MAP_FIXED,
-                    self.file.as_raw_fd(),
+                    file.as_raw_fd(),
                     from as libc::off_t,
                 )
             };
@@ -116,21 +152,36 @@ fn chunks(
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn mapped_file(part: &[u8]) -> Option<(File, u64)> {
+pub(crate) fn origin_of(part: &[u8]) -> Option<(Origin, u64)> {
     let m = map_of(part)?;
-    let file = m.file.try_clone().ok()?;
+    let origin = m.origin.try_clone()?;
     Some((
-        file,
+        origin,
         (part.as_ptr() as usize - m.map.as_ptr() as usize) as u64,
     ))
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) fn mapped_file(_part: &[u8]) -> Option<(File, u64)> {
+pub(crate) fn origin_of(_part: &[u8]) -> Option<(Origin, u64)> {
     None
 }
 
-pub(crate) fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn is_remote(part: &[u8]) -> bool {
+    origin_of(part).is_some_and(|(origin, _)| origin.is_remote())
+}
+
+pub(crate) fn whole_if_remote(part: &[u8]) -> std::io::Result<Option<Fetch>> {
+    if !is_remote(part) {
+        return Ok(None);
+    }
+    let mut fetch = Fetch::over(part)?;
+    if let Some(fetch) = &mut fetch {
+        fetch.fill(std::iter::once(0..part.len()).collect())?;
+    }
+    Ok(fetch)
+}
+
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
@@ -166,7 +217,7 @@ const RUN_PIECE: usize = 1 << 20;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct Fetch {
-    file: File,
+    origin: Origin,
     base: u64,
     buffer: memmap2::MmapMut,
 }
@@ -174,12 +225,16 @@ pub(crate) struct Fetch {
 #[cfg(not(target_family = "wasm"))]
 impl Fetch {
     pub(crate) fn over(data: &[u8]) -> std::io::Result<Option<Fetch>> {
-        let Some((file, base)) = mapped_file(data) else {
+        let Some((origin, base)) = origin_of(data) else {
             return Ok(None);
         };
         // linux and windows use no memory for anonymous pages that are never written
         let buffer = memmap2::MmapMut::map_anon(data.len())?;
-        Ok(Some(Fetch { file, base, buffer }))
+        Ok(Some(Fetch {
+            origin,
+            base,
+            buffer,
+        }))
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
@@ -203,6 +258,17 @@ impl Fetch {
     pub(crate) fn fill(&mut self, spans: Vec<Range<usize>>) -> std::io::Result<()> {
         use rayon::prelude::*;
         let len = self.buffer.len();
+        #[cfg(feature = "remote")]
+        if let Origin::Remote(remote) = &self.origin {
+            let inside: Vec<Range<usize>> = spans
+                .into_iter()
+                .map(|s| s.start.min(len)..s.end.min(len))
+                .collect();
+            let bytes = inside.iter().map(|s| s.len() as u64).sum();
+            crate::reserve_later(bytes).map_err(std::io::Error::other)?;
+            let inside = inside.into_iter();
+            return remote.read_into(&mut self.buffer, self.base, inside);
+        }
         let mut spans: Vec<Range<usize>> = spans
             .into_iter()
             .map(|s| s.start.min(len)..s.end.min(len))
@@ -230,10 +296,10 @@ impl Fetch {
                 (at, start) = (end, end);
             }
         }
-        let (file, base) = (&self.file, self.base);
+        let (origin, base) = (&self.origin, self.base);
         pieces
             .into_par_iter()
-            .try_for_each(|(start, piece)| read_exact_at(file, piece, base + start as u64))
+            .try_for_each(|(start, piece)| origin.read_exact_at(piece, base + start as u64))
     }
 }
 
@@ -383,24 +449,40 @@ impl Source {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn mapped(map: memmap2::Mmap, origin: Origin) -> Source {
+        let held = (0..map.len() / CHUNK + 1).map(|_| AtomicU32::new(0));
+        let map = Arc::new(Map {
+            map,
+            origin,
+            held: held.collect(),
+            is_read_ahead_off: AtomicBool::new(false),
+        });
+        MAPS.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(map.clone());
+        LIVE.fetch_add(1, Ordering::Relaxed);
+        Source::new(Repr::Mapped(map))
+    }
+
+    #[cfg(feature = "remote")]
+    pub fn open_remote(url: &str, options: RemoteOptions) -> std::io::Result<Source> {
+        let remote = Remote::open(url, options)?;
+        let bytes = usize::try_from(remote.len()).map_err(std::io::Error::other)?;
+        // linux and windows use no memory for anonymous pages that are never written
+        let mut buffer = memmap2::MmapMut::map_anon(bytes)?;
+        remote::load_headers(&remote, &mut buffer)?;
+        let origin = Origin::Remote(Arc::new(remote));
+        Ok(Source::mapped(buffer.make_read_only()?, origin))
+    }
+
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Source> {
         let mut file = File::open(path)?;
         #[cfg(not(target_family = "wasm"))]
         // SAFETY: the mapping is read-only. A file that another process cuts short while it
         // is mapped faults on a read, as under any mapped reader.
         if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
-            let held = (0..map.len() / CHUNK + 1).map(|_| AtomicU32::new(0));
-            let map = Arc::new(Map {
-                map,
-                file,
-                held: held.collect(),
-                is_read_ahead_off: AtomicBool::new(false),
-            });
-            MAPS.write()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(map.clone());
-            LIVE.fetch_add(1, Ordering::Relaxed);
-            return Ok(Source::new(Repr::Mapped(map)));
+            return Ok(Source::mapped(map, Origin::File(file)));
         }
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;

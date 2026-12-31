@@ -231,21 +231,24 @@ impl Document {
         Ok(w)
     }
 
-    fn narrow(&self, file: &[u8], view: &View) -> std::borrow::Cow<'_, Document> {
+    fn narrow(&self, file: &[u8], view: &View) -> Result<std::borrow::Cow<'_, Document>> {
         let cs = &self.codestream;
         let total = cs.main.cod.as_ref().map_or(1, |c| c.layers);
         let packed = !cs.ppm.is_empty() || cs.tile_parts.iter().any(|p| !p.ppt.is_empty());
         let Some(layers) = view.layers.filter(|&l| l < total && !packed) else {
-            return std::borrow::Cow::Borrowed(self);
+            return Ok(std::borrow::Cow::Borrowed(self));
         };
         let mut cs = cs.clone();
-        let assembled = keep_layers(&mut cs, self.codestream_bytes(file), layers.max(1));
-        std::borrow::Cow::Owned(Document {
+        let bytes = self.codestream_bytes(file);
+        let whole = crate::io::source::whole_if_remote(bytes)?;
+        let bytes = whole.as_ref().map_or(bytes, |whole| whole.bytes());
+        let assembled = keep_layers(&mut cs, bytes, layers.max(1));
+        Ok(std::borrow::Cow::Owned(Document {
             jp2: self.jp2.clone(),
             codestream: cs,
             codestream_offset: 0,
             assembled: Some(assembled),
-        })
+        }))
     }
 
     pub fn view_size(&self, view: &View, component: Option<usize>) -> Result<(u32, u32)> {
@@ -278,7 +281,7 @@ impl Document {
 
     pub fn decode_view(&self, file: &[u8], view: &View) -> Result<Image> {
         let area = self.window(view.region)?;
-        let doc = self.narrow(file, view);
+        let doc = self.narrow(file, view)?;
         let (cs, bytes, reduce) = (&doc.codestream, doc.codestream_bytes(file), view.reduce);
         image::decode(cs, bytes, reduce, area).map(|(image, _)| image)
     }
@@ -290,7 +293,7 @@ impl Document {
         planes: &mut [&mut [i32]],
     ) -> Result<Vec<Error>> {
         let area = self.window(view.region)?;
-        let doc = self.narrow(file, view);
+        let doc = self.narrow(file, view)?;
         let cs = &doc.codestream;
         let damage =
             image::decode_planes(cs, doc.codestream_bytes(file), view.reduce, area, planes)?;
@@ -299,8 +302,12 @@ impl Document {
 
     pub fn render_view(&self, file: &[u8], view: &View) -> Result<Rendered> {
         let area = self.window(view.region)?;
-        self.narrow(file, view)
-            .render_with(file, RenderOptions::default(), view.reduce, Some(area))
+        self.narrow(file, view)?.render_with(
+            file,
+            RenderOptions::default(),
+            view.reduce,
+            Some(area),
+        )
     }
 
     pub fn render_view_as(
@@ -310,7 +317,7 @@ impl Document {
         options: RenderOptions,
     ) -> Result<Rendered> {
         let area = self.window(view.region)?;
-        self.narrow(file, view)
+        self.narrow(file, view)?
             .render_with(file, options, view.reduce, Some(area))
     }
 
@@ -321,7 +328,7 @@ impl Document {
         sink: &mut (dyn FnMut(&mut Image) -> Result<()> + Send),
     ) -> Result<Vec<Error>> {
         let area = self.window(view.region)?;
-        let doc = self.narrow(file, view);
+        let doc = self.narrow(file, view)?;
         let cs = &doc.codestream;
         let damage =
             image::decode_stripes(cs, doc.codestream_bytes(file), view.reduce, area, sink)?;
@@ -341,7 +348,7 @@ impl Document {
         sink: &mut (dyn FnMut(&[u8]) -> Result<()> + Send),
     ) -> Result<Option<Vec<Error>>> {
         let area = self.window(view.region)?;
-        let doc = self.narrow(file, view);
+        let doc = self.narrow(file, view)?;
         if doc.plain(file, view.reduce, area).is_none() {
             return Ok(None);
         }
@@ -359,7 +366,7 @@ impl Document {
         sink: &mut (dyn FnMut(&mut Rendered, u32) -> Result<()> + Send),
     ) -> Result<Vec<Error>> {
         let area = self.window(view.region)?;
-        self.narrow(file, view)
+        self.narrow(file, view)?
             .render_area(file, options, view.reduce, Some(area), sink)
     }
 

@@ -14,6 +14,9 @@ categories.workspace = true
 name = "excalibur"
 path = "src/main.rs"
 
+[features]
+remote = ["excalibur/remote"]
+
 [dependencies]
 excalibur = { path = "../excalibur", version = "0.1.5" }
 
