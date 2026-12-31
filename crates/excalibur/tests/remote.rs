@@ -10,6 +10,7 @@ use excalibur::decode::{Component, Image};
 use excalibur::encode::{self, Options, wrap_jp2};
 use excalibur::io::Source;
 use excalibur::io::remote::{Remote, RemoteOptions};
+use excalibur::io::s3::{S3Access, S3Credentials, S3Options};
 use excalibur::{Document, Threads, with_threads};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -722,4 +723,47 @@ fn two_decodes_of_one_source_do_not_free_the_bytes_of_each_other() {
             });
         }
     });
+}
+
+#[test]
+fn every_s3_request_is_signed_and_public_ones_are_not() {
+    let credentials = S3Credentials {
+        access_key_id: "key".into(),
+        secret_access_key: "secret".into(),
+        session_token: Some("temporary".into()),
+    };
+    for (access, is_signed) in [
+        (S3Access::Signed(credentials), true),
+        (S3Access::Public, false),
+    ] {
+        let server = serve(file(1000), Duration::ZERO, move |index, request| {
+            let head = &request.head;
+            let signature = "authorization: aws4-hmac-sha256 credential=key/";
+            let has_all = head.contains("get /bucket/a%20folder/picture.jp2 ")
+                && head.contains("x-amz-request-payer: requester")
+                && head.contains(signature) == is_signed
+                && head.contains("/eu-west-1/s3/aws4_request") == is_signed
+                && head.contains("x-amz-security-token: temporary") == is_signed;
+            match (has_all, index) {
+                (false, _) => Answer::Status(403),
+                (true, 1) => Answer::Status(503),
+                (true, _) => Answer::Range,
+            }
+        });
+        let options = RemoteOptions {
+            headers: vec![("x-amz-request-payer".into(), "requester".into())],
+            s3: Some(S3Options {
+                access,
+                region: "eu-west-1".into(),
+                endpoint: server.url.trim_end_matches("/picture.jp2").into(),
+                is_bucket_in_host: false,
+            }),
+            ..options()
+        };
+        for prefix in ["s3://", "/vsis3/"] {
+            let address = format!("{prefix}bucket/a folder/picture.jp2");
+            let remote = Remote::open(&address, options.clone()).unwrap();
+            assert_eq!(read(&remote, &[(500, 600)]).unwrap().len(), 1);
+        }
+    }
 }

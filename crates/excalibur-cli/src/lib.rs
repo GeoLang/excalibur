@@ -65,7 +65,8 @@ const DECODE: &str = "decode options:
                         bits (5 for half floats, 8 for single), written as floats
   --packed              TIFF integers of 1-7 or 9-15 bits stored packed at their own depth
   --deflate --bigtiff --strict --quiet --threads N --memory MiB
-an http:// or https:// input is read by byte ranges, in builds with the remote feature:
+an http://, https://, s3://BUCKET/KEY or /vsis3/BUCKET/KEY input is read by byte ranges, in builds with
+the remote feature:
   --requests N          most requests at once (default 30)
   --request-bytes N     longest byte range of one request (default 2097152)
   --merge-gap N         ranges up to N bytes apart are read as one (default 65536)
@@ -77,6 +78,13 @@ an http:// or https:// input is read by byte ranges, in builds with the remote f
   --connect-timeout MS  (default 10000)
   --read-timeout MS     longest wait for more bytes (default 30000)
   --header 'NAME: VALUE'  send this header with every request (repeatable)
+environment variables for S3:
+  AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, and AWS_SESSION_TOKEN for temporary keys
+  AWS_NO_SIGN_REQUEST=YES  read a public bucket without keys
+  AWS_REGION, or AWS_DEFAULT_REGION  (default us-east-1)
+  AWS_S3_ENDPOINT          address of another server, such as http://localhost:9000
+  AWS_HTTPS=YES|NO         use this instead of what the endpoint starts with (default YES)
+  AWS_VIRTUAL_HOSTING=YES  put the bucket in the host name instead of the path
 ";
 const INPUTS: &str = "encode inputs: TIFF, BigTIFF, PNG, JPEG, BMP, PAM, PFM, PBM, PGM, PPM, PGX, YUV or raw; several, separated by commas,
   are joined into one image in order
@@ -665,14 +673,21 @@ fn milliseconds(v: &str) -> Result<std::time::Duration, std::num::ParseIntError>
 }
 
 fn open(input: &str, d: &Decode) -> Result<io::Source, Box<dyn std::error::Error>> {
-    if !input.starts_with("http://") && !input.starts_with("https://") {
+    let is_s3 = input.starts_with("s3://") || input.starts_with("/vsis3/");
+    if !is_s3 && !input.starts_with("http://") && !input.starts_with("https://") {
         return Ok(io::Source::open(input)?);
     }
     if d.index.is_some() || d.block_stats.is_some() || d.stats {
         return Err("--index, --block-stats and --stats need a local file".into());
     }
     #[cfg(feature = "remote")]
-    return Ok(io::Source::open_remote(input, d.remote.clone())?);
+    {
+        let mut remote = d.remote.clone();
+        if is_s3 {
+            remote.s3 = Some(io::s3::S3Options::from_environment()?);
+        }
+        Ok(io::Source::open_remote(input, remote)?)
+    }
     #[cfg(not(feature = "remote"))]
     Err("this build reads no urls, build it with --features remote".into())
 }

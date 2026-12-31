@@ -9,6 +9,8 @@ pub mod raw;
 #[cfg(feature = "remote")]
 pub mod remote;
 pub mod rows;
+#[cfg(feature = "remote")]
+pub mod s3;
 pub mod scale;
 pub(crate) mod source;
 pub mod tiff;

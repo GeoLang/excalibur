@@ -4,12 +4,15 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use reqsign_aws_v4::Credential;
+use reqsign_core::Signer;
 use reqwest::header::{CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE};
 use reqwest::{Client, StatusCode, Url};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use super::s3::{self, S3Options};
 use crate::codestream::markers;
 use crate::jp2::is_jp2;
 
@@ -26,6 +29,7 @@ pub struct RemoteOptions {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub headers: Vec<(String, String)>,
+    pub s3: Option<S3Options>,
 }
 
 impl Default for RemoteOptions {
@@ -42,6 +46,7 @@ impl Default for RemoteOptions {
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(30),
             headers: Vec::new(),
+            s3: None,
         }
     }
 }
@@ -76,6 +81,8 @@ struct Requests {
     client: Client,
     url: Url,
     version: Option<HeaderValue>,
+    headers: HeaderMap,
+    signer: Option<Signer<Credential>>,
     options: RemoteOptions,
 }
 
@@ -90,7 +97,7 @@ enum Failure {
     Lasting(String),
 }
 
-fn invalid(detail: impl ToString) -> io::Error {
+pub(super) fn invalid(detail: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, detail.to_string())
 }
 
@@ -158,16 +165,28 @@ fn is_passing(status: StatusCode) -> bool {
 }
 
 impl Requests {
+    async fn headers_for(&self, span: &Range<u64>) -> Result<HeaderMap, String> {
+        let mut request = http::Request::get(self.url.as_str())
+            .header(RANGE, format!("bytes={}-{}", span.start, span.end - 1))
+            .body(())
+            .map_err(|e| e.to_string())?;
+        request.headers_mut().extend(self.headers.clone());
+        if let Some(version) = &self.version {
+            request.headers_mut().insert(IF_MATCH, version.clone());
+        }
+        let (mut request, ()) = request.into_parts();
+        if let Some(signer) = &self.signer {
+            let signed = signer.sign(&mut request, None).await;
+            signed.map_err(|e| e.to_string())?;
+        }
+        Ok(request.headers)
+    }
+
     async fn send(&self, span: &Range<u64>) -> Result<Reply, Failure> {
         // reqwest puts the url in its errors, and signed urls have secrets in the query
         let failed = |e: reqwest::Error| Failure::Passing(e.without_url().to_string());
-        let mut request = self
-            .client
-            .get(self.url.clone())
-            .header(RANGE, format!("bytes={}-{}", span.start, span.end - 1));
-        if let Some(version) = &self.version {
-            request = request.header(IF_MATCH, version.clone());
-        }
+        let headers = self.headers_for(span).await.map_err(Failure::Lasting)?;
+        let request = self.client.get(self.url.clone()).headers(headers);
         let reply = request.send().await.map_err(failed)?;
         match reply.status() {
             StatusCode::PARTIAL_CONTENT => {}
@@ -247,15 +266,24 @@ impl Remote {
             .enable_all()
             .build()?;
         let client = Client::builder()
-            .default_headers(headers)
             .connect_timeout(options.connect_timeout)
             .read_timeout(options.read_timeout)
             .build()
             .map_err(invalid)?;
+        let (url, signer) = match s3::object_of(url) {
+            Some(object) => {
+                let s3 = options.s3.as_ref();
+                let s3 = s3.ok_or_else(|| invalid("S3 addresses need RemoteOptions::s3"))?;
+                (s3.url_of(object)?, s3.signer())
+            }
+            None => (Url::parse(url).map_err(invalid)?, None),
+        };
         let mut requests = Requests {
             client,
-            url: Url::parse(url).map_err(invalid)?,
+            url,
             version: None,
+            headers,
+            signer,
             options,
         };
         let first = 0..requests.options.first_read_bytes as u64;
