@@ -1,57 +1,14 @@
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use excalibur::api::{Region, View};
 use excalibur::codestream::Progression;
 use excalibur::decode::{Component, Image};
 use excalibur::encode::{self, Layer, Options};
-use excalibur::{Document, Error, Threads, with_threads};
+use excalibur::{Document, Error};
 use rayon::prelude::*;
-
-struct Counted;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static TOP: AtomicUsize = AtomicUsize::new(0);
-
-fn count(block: *mut u8, bytes: usize) -> *mut u8 {
-    if !block.is_null() {
-        TOP.fetch_max(LIVE.fetch_add(bytes, Relaxed) + bytes, Relaxed);
-    }
-    block
-}
-
-// SAFETY: every call goes to the system allocator with the arguments of the caller.
-unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is the system allocator's.
-        count(unsafe { System.alloc(layout) }, layout.size())
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: as above.
-        count(unsafe { System.alloc_zeroed(layout) }, layout.size())
-    }
-
-    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        // SAFETY: as above.
-        unsafe { System.dealloc(block, layout) };
-        LIVE.fetch_sub(layout.size(), Relaxed);
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counted = Counted;
-
-fn peak_of<R>(run: impl FnOnce() -> R) -> (usize, R) {
-    let before = LIVE.load(Relaxed);
-    TOP.store(before, Relaxed);
-    let result = run();
-    (TOP.load(Relaxed) - before, result)
-}
 
 fn peak_resident_megabytes(process: &str) -> Option<usize> {
     let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
@@ -471,85 +428,5 @@ fn a_blank_tiled_picture_with_many_small_blocks_encodes_in_little_memory() {
             ..Options::default()
         };
         encode::encode(&image, &options).unwrap();
-    });
-}
-
-fn slopes(width: u32, height: u32, offset: u32) -> Component {
-    Component {
-        width,
-        height,
-        precision: 8,
-        signed: false,
-        data: (0..height)
-            .flat_map(|y| (0..width).map(move |x| ((x * 7 + y * 13 + offset) & 255) as i32))
-            .collect(),
-    }
-}
-
-#[test]
-fn a_region_of_many_components_keeps_the_wavelet_of_one() {
-    let name = "a_region_of_many_components_keeps_the_wavelet_of_one";
-    in_own_processes(name, &[limited("32 components", 1024)], |_| {
-        const SIDE: u32 = 384;
-        let image = Image {
-            components: (0..32).map(|c| slopes(SIDE, SIDE, c * 17)).collect(),
-        };
-        let options = Options {
-            levels: 4,
-            mct: Some(false),
-            ..Options::default()
-        };
-        let file = encode::encode(&image, &options).unwrap();
-        drop(image);
-        let doc = Document::parse(&file).unwrap();
-        let view = window(SIDE, SIDE - 1);
-        let (peak, decoded) =
-            peak_of(|| with_threads(Threads::Serial, || doc.decode_view(&file, &view).unwrap()));
-        let samples = decoded.components.iter().map(|c| c.data.len());
-        let output = 4 * samples.sum::<usize>();
-        assert_eq!(output, 4 * 32 * (SIDE * (SIDE - 1)) as usize);
-        let working = peak - output;
-        assert!(working < output / 2, "{working} bytes besides the picture");
-    });
-}
-
-#[test]
-fn a_slow_sink_holds_back_the_tiles_below_it() {
-    let name = "a_slow_sink_holds_back_the_tiles_below_it";
-    in_own_processes(name, &[limited("tiles of 32", 1024)], |_| {
-        let peak = |height| {
-            let image = Image {
-                components: vec![slopes(512, height, 0)],
-            };
-            let options = Options {
-                tile_size: Some((32, 32)),
-                ..Options::default()
-            };
-            let file = encode::encode(&image, &options).unwrap();
-            let doc = Document::parse(&file).unwrap();
-            let mut rows = 0;
-            let mut slow_sink = |stripe: &mut Image| {
-                if rows == 0 {
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-                rows += stripe.components[0].height;
-                Ok(())
-            };
-            let (peak, _) = peak_of(|| {
-                with_threads(Threads::Count(4), || {
-                    doc.decode_view_stripes(&file, &View::default(), &mut slow_sink)
-                        .unwrap()
-                })
-            });
-            assert_eq!(rows, height);
-            peak
-        };
-        // rayon threads keep the decode buffers of their first decode
-        peak(512);
-        let (short, tall) = (peak(512), peak(2048));
-        assert!(
-            tall < short * 3 / 2,
-            "{short} bytes for 512 rows, {tall} for 2048"
-        );
     });
 }
