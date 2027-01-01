@@ -65,8 +65,8 @@ const DECODE: &str = "decode options:
                         bits (5 for half floats, 8 for single), written as floats
   --packed              TIFF integers of 1-7 or 9-15 bits stored packed at their own depth
   --deflate --bigtiff --strict --quiet --threads N --memory MiB
-an http://, https://, s3://BUCKET/KEY or /vsis3/BUCKET/KEY input is read by byte ranges, in builds with
-the remote feature:
+an http:// or https:// address, or BUCKET/KEY after s3://, gs://, az://, /vsis3/, /vsigs/ or /vsiaz/ is
+read by byte ranges, in builds with the remote feature:
   --requests N          most requests at once (default 30)
   --request-bytes N     longest byte range of one request (default 2097152)
   --merge-gap N         ranges up to N bytes apart are read as one (default 65536)
@@ -85,6 +85,14 @@ environment variables for S3:
   AWS_S3_ENDPOINT          address of another server, such as http://localhost:9000
   AWS_HTTPS=YES|NO         use this instead of what the endpoint starts with (default YES)
   AWS_VIRTUAL_HOSTING=YES  put the bucket in the host name instead of the path
+environment variables for Google Cloud Storage:
+  GS_ACCESS_KEY_ID, GS_SECRET_ACCESS_KEY  HMAC keys of the interoperability settings
+  GS_NO_SIGN_REQUEST=YES   read a public bucket without keys
+  CPL_GS_ENDPOINT          address of another server
+environment variables for Azure:
+  AZURE_STORAGE_ACCOUNT, with AZURE_STORAGE_KEY (or AZURE_STORAGE_ACCESS_KEY) or AZURE_STORAGE_SAS_TOKEN
+  AZURE_NO_SIGN_REQUEST=YES  read a public container without a key
+  CPL_AZURE_ENDPOINT       address of another server, such as http://127.0.0.1:10000/devstoreaccount1
 ";
 const INPUTS: &str = "encode inputs: TIFF, BigTIFF, PNG, JPEG, BMP, PAM, PFM, PBM, PGM, PPM, PGX, YUV or raw; several, separated by commas,
   are joined into one image in order
@@ -673,8 +681,10 @@ fn milliseconds(v: &str) -> Result<std::time::Duration, std::num::ParseIntError>
 }
 
 fn open(input: &str, d: &Decode) -> Result<io::Source, Box<dyn std::error::Error>> {
-    let is_s3 = input.starts_with("s3://") || input.starts_with("/vsis3/");
-    if !is_s3 && !input.starts_with("http://") && !input.starts_with("https://") {
+    let remote_prefixes = [
+        "http://", "https://", "s3://", "/vsis3/", "gs://", "/vsigs/", "az://", "/vsiaz/",
+    ];
+    if !remote_prefixes.iter().any(|p| input.starts_with(p)) {
         return Ok(io::Source::open(input)?);
     }
     if d.index.is_some() || d.block_stats.is_some() || d.stats {
@@ -683,9 +693,7 @@ fn open(input: &str, d: &Decode) -> Result<io::Source, Box<dyn std::error::Error
     #[cfg(feature = "remote")]
     {
         let mut remote = d.remote.clone();
-        if is_s3 {
-            remote.s3 = Some(io::s3::S3Options::from_environment()?);
-        }
+        remote.read_environment_for(input)?;
         Ok(io::Source::open_remote(input, remote)?)
     }
     #[cfg(not(feature = "remote"))]

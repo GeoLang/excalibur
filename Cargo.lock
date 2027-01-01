@@ -28,6 +28,9 @@ name = "asyncband"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
+dependencies = [
+ "hashbrown",
+]
 
 [[package]]
 name = "atomic-waker"
@@ -229,6 +232,7 @@ dependencies = [
  "moxcms",
  "rayon",
  "reqsign-aws-v4",
+ "reqsign-azure-storage",
  "reqsign-core",
  "reqsign-crypto-aws-lc-rs",
  "reqwest",
@@ -802,6 +806,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "pem"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
+dependencies = [
+ "base64",
+ "serde_core",
+]
+
+[[package]]
 name = "pem-rfc7468"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1025,6 +1039,26 @@ dependencies = [
  "log",
  "quick-xml",
  "reqsign-aws-core",
+ "reqsign-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "reqsign-azure-storage"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb7b0a83fda90a945818c15015f0f6e038ca64254dc351c73af12842441802f"
+dependencies = [
+ "anyhow",
+ "asyncband",
+ "base64",
+ "bytes",
+ "form_urlencoded",
+ "http",
+ "log",
+ "pem",
+ "percent-encoding",
  "reqsign-core",
  "serde",
  "serde_json",

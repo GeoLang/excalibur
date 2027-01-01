@@ -1,4 +1,8 @@
+#[cfg(feature = "remote")]
+pub mod azure;
 pub mod bmp;
+#[cfg(feature = "remote")]
+mod cloud;
 pub mod exif;
 pub mod jpeg;
 pub mod pfm;

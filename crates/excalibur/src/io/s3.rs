@@ -2,10 +2,10 @@ use std::fmt;
 use std::io;
 
 use reqsign_aws_v4::{Credential, RequestSigner, StaticCredentialProvider};
-use reqsign_core::{Context, Signer};
-use reqsign_crypto_aws_lc_rs::AwsLcCryptoProvider;
+use reqsign_core::Signer;
 use reqwest::Url;
 
+use super::cloud::{self, CloudSigner, Request, Variables};
 use super::remote::invalid;
 
 #[derive(Clone)]
@@ -35,47 +35,17 @@ pub struct S3Options {
     pub is_bucket_in_host: bool,
 }
 
-fn is_yes(name: &str, value: &str) -> io::Result<bool> {
-    match value.to_ascii_uppercase().as_str() {
-        "YES" | "TRUE" | "ON" | "1" => Ok(true),
-        "NO" | "FALSE" | "OFF" | "0" => Ok(false),
-        _ => Err(invalid(format!("{name} is {value}, not YES or NO"))),
-    }
-}
-
 impl S3Options {
-    pub fn from_environment() -> io::Result<S3Options> {
-        S3Options::from_variables(|name| std::env::var(name).ok())
-    }
-
     pub fn from_variables(variable: impl Fn(&str) -> Option<String>) -> io::Result<S3Options> {
-        let variable = |name: &str| variable(name).filter(|value| !value.is_empty());
-        let flag = |name: &str| {
-            let value = variable(name);
-            value.map(|value| is_yes(name, &value)).transpose()
-        };
-        let access = if flag("AWS_NO_SIGN_REQUEST")? == Some(true) {
-            S3Access::Public
-        } else {
-            let needed = |name: &str| {
-                variable(name).ok_or_else(|| {
-                    invalid(format!(
-                        "{name} is not set, public buckets need AWS_NO_SIGN_REQUEST=YES"
-                    ))
-                })
-            };
-            S3Access::Signed(S3Credentials {
-                access_key_id: needed("AWS_ACCESS_KEY_ID")?,
-                secret_access_key: needed("AWS_SECRET_ACCESS_KEY")?,
-                session_token: variable("AWS_SESSION_TOKEN"),
-            })
-        };
-        let region = variable("AWS_REGION").or_else(|| variable("AWS_DEFAULT_REGION"));
+        let variables = Variables(variable);
+        let access = access(&variables, "AWS")?;
+        let region = variables.get("AWS_REGION");
+        let region = region.or_else(|| variables.get("AWS_DEFAULT_REGION"));
         let region = region.unwrap_or_else(|| "us-east-1".into());
-        let endpoint = variable("AWS_S3_ENDPOINT");
+        let endpoint = variables.get("AWS_S3_ENDPOINT");
         let endpoint = endpoint.unwrap_or_else(|| format!("s3.{region}.amazonaws.com"));
         let (scheme, host) = endpoint.split_once("://").unwrap_or(("https", &endpoint));
-        let scheme = match flag("AWS_HTTPS")? {
+        let scheme = match variables.flag("AWS_HTTPS")? {
             Some(true) => "https",
             Some(false) => "http",
             None => scheme,
@@ -84,41 +54,42 @@ impl S3Options {
             access,
             endpoint: format!("{scheme}://{host}"),
             region,
-            is_bucket_in_host: flag("AWS_VIRTUAL_HOSTING")?.unwrap_or(false),
+            is_bucket_in_host: variables.flag("AWS_VIRTUAL_HOSTING")?.unwrap_or(false),
         })
     }
 
-    pub(crate) fn url_of(&self, object: &str) -> io::Result<Url> {
-        let (bucket, key) = object
-            .split_once('/')
-            .filter(|(bucket, key)| !bucket.is_empty() && !key.is_empty())
-            .ok_or_else(|| invalid(format!("{object} is not a bucket and a key")))?;
-        // urls lose the segments . and .. on the way to the server
-        if key.split('/').any(|segment| matches!(segment, "." | "..")) {
-            return Err(invalid(format!("the key {key} has a . or .. segment")));
-        }
+    pub fn google_from_variables(
+        variable: impl Fn(&str) -> Option<String>,
+    ) -> io::Result<S3Options> {
+        let variables = Variables(variable);
+        let endpoint = variables.get("CPL_GS_ENDPOINT");
+        Ok(S3Options {
+            access: access(&variables, "GS")?,
+            region: "auto".into(),
+            endpoint: endpoint.unwrap_or_else(|| "https://storage.googleapis.com".into()),
+            is_bucket_in_host: false,
+        })
+    }
+
+    pub(super) fn request_for(&self, object: &str) -> io::Result<Request> {
+        let (bucket, key) = cloud::bucket_and_key(object)?;
         let mut url = Url::parse(&self.endpoint).map_err(invalid)?;
         if self.is_bucket_in_host {
             let host = url.host_str().unwrap_or_default();
             let host = format!("{bucket}.{host}");
             url.set_host(Some(&host)).map_err(invalid)?;
+            cloud::append(&mut url, key)?;
+        } else {
+            cloud::append(&mut url, object)?;
         }
-        let mut segments = url
-            .path_segments_mut()
-            .map_err(|()| invalid(format!("{} is not an S3 endpoint", self.endpoint)))?;
-        segments.pop_if_empty();
-        if !self.is_bucket_in_host {
-            segments.push(bucket);
-        }
-        segments.extend(key.split('/'));
-        drop(segments);
-        Ok(url)
+        let signer = match &self.access {
+            S3Access::Signed(credentials) => Some(CloudSigner::S3(self.signer(credentials))),
+            S3Access::Public => None,
+        };
+        Ok(Request { url, signer })
     }
 
-    pub(crate) fn signer(&self) -> Option<Signer<Credential>> {
-        let S3Access::Signed(credentials) = &self.access else {
-            return None;
-        };
+    fn signer(&self, credentials: &S3Credentials) -> Signer<Credential> {
         let mut provider = StaticCredentialProvider::new(
             &credentials.access_key_id,
             &credentials.secret_access_key,
@@ -126,17 +97,28 @@ impl S3Options {
         if let Some(token) = &credentials.session_token {
             provider = provider.with_session_token(token);
         }
-        Some(Signer::new(
-            Context::new().with_crypto(AwsLcCryptoProvider::new()),
-            provider,
-            RequestSigner::new("s3", &self.region),
-        ))
+        let signer = RequestSigner::new("s3", &self.region);
+        Signer::new(cloud::signing_context(), provider, signer)
     }
 }
 
-pub(crate) fn object_of(address: &str) -> Option<&str> {
-    let prefixes = ["s3://", "/vsis3/"];
-    prefixes.iter().find_map(|p| address.strip_prefix(p))
+fn access<F: Fn(&str) -> Option<String>>(
+    variables: &Variables<F>,
+    prefix: &str,
+) -> io::Result<S3Access> {
+    let public = format!("{prefix}_NO_SIGN_REQUEST");
+    if variables.flag(&public)? == Some(true) {
+        return Ok(S3Access::Public);
+    }
+    let needed = |name: &str| {
+        let value = variables.needed(&format!("{prefix}_{name}"));
+        value.map_err(|e| invalid(format!("{e}, public buckets need {public}=YES")))
+    };
+    Ok(S3Access::Signed(S3Credentials {
+        access_key_id: needed("ACCESS_KEY_ID")?,
+        secret_access_key: needed("SECRET_ACCESS_KEY")?,
+        session_token: variables.get(&format!("{prefix}_SESSION_TOKEN")),
+    }))
 }
 
 #[cfg(test)]
@@ -195,15 +177,18 @@ mod tests {
                 "http://localhost:9000/b/a%20b%3Fc%23d%2520.jp2".into(),
             ),
         ] {
-            let url = options(&variables).unwrap().url_of(object).unwrap();
-            assert_eq!(url.as_str(), expected);
+            let request = options(&variables).unwrap().request_for(object).unwrap();
+            assert_eq!(request.url.as_str(), expected);
         }
     }
 
     #[test]
     fn addresses_without_a_key_are_refused() {
         for object in ["", "b", "b/", "/a.jp2", "b/../a.jp2"] {
-            assert!(options(&[]).unwrap().url_of(object).is_err(), "{object}");
+            assert!(
+                options(&[]).unwrap().request_for(object).is_err(),
+                "{object}"
+            );
         }
     }
 
@@ -226,5 +211,25 @@ mod tests {
         for secret in ["key", "secret", "token"] {
             assert!(!text.contains(secret), "{text}");
         }
+    }
+
+    #[test]
+    fn google_uses_its_own_keys_and_address() {
+        let google = |variables: &[(&str, &str)]| {
+            S3Options::google_from_variables(|name| {
+                let found = variables.iter().find(|(n, _)| *n == name);
+                found.map(|(_, value)| value.to_string())
+            })
+        };
+        let keys = [
+            ("GS_ACCESS_KEY_ID", "id"),
+            ("GS_SECRET_ACCESS_KEY", "secret"),
+        ];
+        let options = google(&keys).unwrap();
+        let url = options.request_for("b/a.jp2").unwrap().url;
+        assert_eq!(url.as_str(), "https://storage.googleapis.com/b/a.jp2");
+        assert_eq!(options.region, "auto");
+        let error = google(&[("AWS_ACCESS_KEY_ID", "id")]).unwrap_err();
+        assert!(error.to_string().contains("GS_ACCESS_KEY_ID"), "{error}");
     }
 }

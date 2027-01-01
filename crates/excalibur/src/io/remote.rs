@@ -4,15 +4,15 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use reqsign_aws_v4::Credential;
-use reqsign_core::Signer;
 use reqwest::header::{CONTENT_RANGE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE};
 use reqwest::{Client, StatusCode, Url};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use super::s3::{self, S3Options};
+use super::azure::AzureOptions;
+use super::cloud::{self, CloudSigner};
+use super::s3::S3Options;
 use crate::codestream::markers;
 use crate::jp2::is_jp2;
 
@@ -30,6 +30,8 @@ pub struct RemoteOptions {
     pub read_timeout: Duration,
     pub headers: Vec<(String, String)>,
     pub s3: Option<S3Options>,
+    pub google: Option<S3Options>,
+    pub azure: Option<AzureOptions>,
 }
 
 impl Default for RemoteOptions {
@@ -47,6 +49,8 @@ impl Default for RemoteOptions {
             read_timeout: Duration::from_secs(30),
             headers: Vec::new(),
             s3: None,
+            google: None,
+            azure: None,
         }
     }
 }
@@ -82,7 +86,7 @@ struct Requests {
     url: Url,
     version: Option<HeaderValue>,
     headers: HeaderMap,
-    signer: Option<Signer<Credential>>,
+    signer: Option<CloudSigner>,
     options: RemoteOptions,
 }
 
@@ -176,7 +180,7 @@ impl Requests {
         }
         let (mut request, ()) = request.into_parts();
         if let Some(signer) = &self.signer {
-            let signed = signer.sign(&mut request, None).await;
+            let signed = signer.sign(&mut request).await;
             signed.map_err(|e| e.to_string())?;
         }
         Ok(request.headers)
@@ -270,14 +274,7 @@ impl Remote {
             .read_timeout(options.read_timeout)
             .build()
             .map_err(invalid)?;
-        let (url, signer) = match s3::object_of(url) {
-            Some(object) => {
-                let s3 = options.s3.as_ref();
-                let s3 = s3.ok_or_else(|| invalid("S3 addresses need RemoteOptions::s3"))?;
-                (s3.url_of(object)?, s3.signer())
-            }
-            None => (Url::parse(url).map_err(invalid)?, None),
-        };
+        let cloud::Request { url, signer } = cloud::request_for(url, &options)?;
         let mut requests = Requests {
             client,
             url,
