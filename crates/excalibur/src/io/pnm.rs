@@ -348,7 +348,7 @@ impl<W: std::io::Write> Writer<W> {
         let Some(c0) = first.components.first() else {
             return Ok(None);
         };
-        let n = if first.components.len() >= 3 { 3 } else { 1 };
+        let n = channels_written(first.components.len());
         if first.components[..n].iter().any(|c| {
             c.width != c0.width
                 || c.height != c0.height
@@ -417,6 +417,10 @@ impl<W: std::io::Write> Writer<W> {
         self.out.flush()?;
         Ok(self.out)
     }
+}
+
+pub fn channels_written(channels: usize) -> usize {
+    if channels >= 3 { 3 } else { 1 }
 }
 
 pub fn write(image: &Image) -> Option<Vec<u8>> {

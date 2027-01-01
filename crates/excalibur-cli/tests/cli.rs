@@ -1160,3 +1160,51 @@ fn movies_decode_to_numbered_frames() {
     ok(&["encode", &picture, &coded]);
     fails(&["decode", &coded, &s.path("p.png"), "--frame", "0"], 1);
 }
+
+fn pam(channels: usize) -> Vec<u8> {
+    let head = format!("P7\nWIDTH 20\nHEIGHT 10\nDEPTH {channels}\nMAXVAL 255\nENDHDR\n");
+    let samples = (0..200 * channels).map(|i| (i * 7 % 256) as u8);
+    head.bytes().chain(samples).collect()
+}
+
+#[test]
+fn unknown_output_extensions_are_refused() {
+    let s = Scratch::new();
+    let coded = s.path("in.j2k");
+    ok(&["encode", &s.write("in.pam", &pam(3)), &coded]);
+    for name in ["out.jpg", "out.ref", "out"] {
+        let error = fails(&["decode", &coded, &s.path(name)], 1);
+        assert!(error.contains("ppm"), "{error}");
+        assert!(!std::path::Path::new(&s.path(name)).exists(), "{name}");
+    }
+    let raw = s.path("out.bin");
+    ok(&["decode", &coded, &raw, "--raw", "20,10,3,8,u"]);
+    assert_eq!(s.read("out.bin").len(), 600);
+}
+
+#[test]
+fn channels_left_out_of_an_output_are_reported() {
+    let s = Scratch::new();
+    for (channels, output, options, written) in [
+        (4, "out.ppm", &[][..], Some(3)),
+        (2, "out.pgm", &[], Some(1)),
+        (4, "out.png", &[], Some(3)),
+        (4, "out.ppm", &["--scale", "0.5"], Some(3)),
+        (4, "out.ppm", &["--quiet"], None),
+        (4, "out.tif", &[], None),
+        (3, "out.ppm", &[], None),
+        (1, "out.png", &[], None),
+    ] {
+        let coded = s.path("in.j2k");
+        ok(&["encode", &s.write("in.pam", &pam(channels)), &coded]);
+        let output = s.path(output);
+        let out = run(&[&["decode", &coded, &output][..], options].concat());
+        let text = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}");
+        let expected = written.map(|n| format!("{output} has {n} of {channels} channels"));
+        match expected {
+            Some(expected) => assert!(text.contains(&expected), "{text}"),
+            None => assert!(!text.contains("channels"), "{output} {options:?}: {text}"),
+        }
+    }
+}

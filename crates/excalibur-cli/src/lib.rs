@@ -700,7 +700,16 @@ fn open(input: &str, d: &Decode) -> Result<io::Source, Box<dyn std::error::Error
     Err("this build reads no urls, build it with --features remote".into())
 }
 
+const OUTPUTS: &[&str] = &[
+    "tif", "tiff", "btf", "tf8", "png", "bmp", "dib", "pam", "pfm", "pbm", "pgm", "ppm", "pnm",
+    "pgx", "yuv", "raw",
+];
+
 fn decode_file(input: &str, output: &str, d: &Decode) -> Result<(), Box<dyn std::error::Error>> {
+    if d.raw.is_none() && !OUTPUTS.contains(&io::extension(output).as_str()) {
+        let known = OUTPUTS.join(", ");
+        return Err(format!("{output}: the output needs one of the extensions {known}").into());
+    }
     let data = open(input, d)?;
     if let Some(path) = &d.index {
         write_index(path, &data)?;
@@ -928,12 +937,22 @@ fn append(whole: &mut Image, s: &Image) {
     }
 }
 
+fn say_left_out(output: &str, written: usize, channels: usize) {
+    if written < channels {
+        say!("excalibur: {output} has {written} of {channels} channels, a TIFF has all of them");
+    }
+}
+
 fn save(path: &str, r: &io::Raster, d: &Decode) -> Result<(), Box<dyn std::error::Error>> {
     let ext = io::extension(path);
     let bytes = match ext.as_str() {
         _ if d.raw.is_some() => io::raw::write(r, d.raw.as_ref().ok_or("raw layout")?)?,
-        "pgm" | "ppm" | "pnm" => io::pnm::write(&r.image)
-            .ok_or("PGM/PPM output needs equal unsigned channels of up to 16 bits")?,
+        "pgm" | "ppm" | "pnm" => {
+            let channels = r.image.components.len();
+            say_left_out(path, io::pnm::channels_written(channels), channels);
+            io::pnm::write(&r.image)
+                .ok_or("PGM/PPM output needs equal unsigned channels of up to 16 bits")?
+        }
         "pbm" => {
             io::pnm::write_pbm(&r.image).ok_or("PBM output needs one unsigned 1-bit channel")?
         }
@@ -1119,9 +1138,13 @@ impl Out {
         meta: &io::Metadata,
     ) -> excalibur::Result<Out> {
         let image = &r.image;
+        let channels = image.components.len() + r.extra.len();
         if png {
             return match io::png::Writer::new(create(output)?, image, height, meta)? {
-                Some(w) => Ok(Out::Png(w)),
+                Some(w) => {
+                    say_left_out(output, image.components.len(), channels);
+                    Ok(Out::Png(w))
+                }
                 None => Err(excalibur::Error::Unsupported {
                     what: "PNG output",
                     detail: "channels are signed, empty or differ in size".into(),
@@ -1129,6 +1152,8 @@ impl Out {
             };
         }
         if let Some(w) = io::pnm::Writer::new(create(output)?, image, height)? {
+            let written = io::pnm::channels_written(image.components.len());
+            say_left_out(output, written, channels);
             return Ok(Out::Pnm(w));
         }
         std::fs::remove_file(output)?;
@@ -1137,6 +1162,7 @@ impl Out {
             .iter()
             .map(|c| c.height + height - r.height)
             .collect();
+        say_left_out(output, image.components.len(), channels);
         Out::pgx(output, image, &heights, true)
     }
 
