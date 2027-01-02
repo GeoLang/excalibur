@@ -96,9 +96,10 @@ impl Layout {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
-unsafe fn unpack_u8_avx512(body: &[u8], out: &mut [i32], mask: u8) {
+fn unpack_u8_avx512(body: &[u8], out: &mut [i32], mask: u8) {
     use std::arch::x86_64::*;
     let (chunks, tail) = body.as_chunks::<16>();
+    assert!(out.len() >= 16 * chunks.len());
     let mv = _mm512_set1_epi32(i32::from(mask));
     let masked = mask != 0xFF;
     let mut at = 0;
@@ -121,9 +122,10 @@ unsafe fn unpack_u8_avx512(body: &[u8], out: &mut [i32], mask: u8) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_u8_avx2(body: &[u8], out: &mut [i32], mask: u8) {
+fn unpack_u8_avx2(body: &[u8], out: &mut [i32], mask: u8) {
     use std::arch::x86_64::*;
     let (chunks, tail) = body.as_chunks::<8>();
+    assert!(out.len() >= 8 * chunks.len());
     let mv = _mm256_set1_epi32(i32::from(mask));
     let masked = mask != 0xFF;
     let mut at = 0;
@@ -146,9 +148,10 @@ unsafe fn unpack_u8_avx2(body: &[u8], out: &mut [i32], mask: u8) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn unpack_u8_neon(body: &[u8], out: &mut [i32], mask: u8) {
+fn unpack_u8_neon(body: &[u8], out: &mut [i32], mask: u8) {
     use std::arch::aarch64::*;
     let (chunks, tail) = body.as_chunks::<16>();
+    assert!(out.len() >= 16 * chunks.len());
     let mv = vdupq_n_u8(mask);
     let masked = mask != 0xFF;
     let mut at = 0;
@@ -187,9 +190,10 @@ unsafe fn unpack_u8_neon(body: &[u8], out: &mut [i32], mask: u8) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
-unsafe fn unpack_u16_le_avx512(body: &[u8], out: &mut [i32], mask: u16) {
+fn unpack_u16_le_avx512(body: &[u8], out: &mut [i32], mask: u16) {
     use std::arch::x86_64::*;
     let (chunks, tail) = body.as_chunks::<32>();
+    assert!(out.len() >= 16 * chunks.len());
     let mv = _mm512_set1_epi32(i32::from(mask));
     let masked = mask != 0xFFFF;
     let mut at = 0;
@@ -212,9 +216,10 @@ unsafe fn unpack_u16_le_avx512(body: &[u8], out: &mut [i32], mask: u16) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn unpack_u16_le_avx2(body: &[u8], out: &mut [i32], mask: u16) {
+fn unpack_u16_le_avx2(body: &[u8], out: &mut [i32], mask: u16) {
     use std::arch::x86_64::*;
     let (chunks, tail) = body.as_chunks::<16>();
+    assert!(out.len() >= 8 * chunks.len());
     let mv = _mm256_set1_epi32(i32::from(mask));
     let masked = mask != 0xFFFF;
     let mut at = 0;
@@ -237,9 +242,10 @@ unsafe fn unpack_u16_le_avx2(body: &[u8], out: &mut [i32], mask: u16) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn unpack_u16_le_neon(body: &[u8], out: &mut [i32], mask: u16) {
+fn unpack_u16_le_neon(body: &[u8], out: &mut [i32], mask: u16) {
     use std::arch::aarch64::*;
     let (chunks, tail) = body.as_chunks::<16>();
+    assert!(out.len() >= 8 * chunks.len());
     let mv = vdupq_n_u16(mask);
     let masked = mask != 0xFFFF;
     let mut at = 0;

@@ -759,7 +759,7 @@ fn ends_f32(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn hrow_neon(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tail: usize) {
+fn hrow_neon(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tail: usize) {
     use std::arch::aarch64::*;
     let kv = vdupq_n_f32(if high { K as f32 } else { 1.0 / K as f32 });
     let c = LIFTS.map(|c| vdupq_n_f32(c));
@@ -807,7 +807,7 @@ unsafe fn hrow_neon(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tai
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn hrow_avx512(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tail: usize) {
+fn hrow_avx512(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tail: usize) {
     use std::arch::x86_64::*;
     let kv = _mm512_set1_ps(if high { K as f32 } else { 1.0 / K as f32 });
     let c = LIFTS.map(|c| _mm512_set1_ps(c));
@@ -916,7 +916,7 @@ unsafe fn prev_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn hrow_avx2(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tail: usize) {
+fn hrow_avx2(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tail: usize) {
     use std::arch::x86_64::*;
     let kv = _mm256_set1_ps(if high { K as f32 } else { 1.0 / K as f32 });
     let c = LIFTS.map(|c| _mm256_set1_ps(c));
@@ -973,7 +973,7 @@ unsafe fn hrow_avx2(row: &[f32], high: bool, lo: &mut [f32], hi: &mut [f32], tai
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn vstep_avx512(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
+fn vstep_avx512(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
     use std::arch::x86_64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -999,7 +999,7 @@ unsafe fn vstep_avx512(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn vstep_neon(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
+fn vstep_neon(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
     use std::arch::aarch64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1025,7 +1025,7 @@ unsafe fn vstep_neon(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn vstep_avx2(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
+fn vstep_avx2(c: f32, x: &mut [f32], a: &[f32], b: &[f32]) {
     use std::arch::x86_64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1107,7 +1107,7 @@ fn hrow_i32_on(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn hrow_avx512_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usize) {
+fn hrow_avx512_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usize) {
     use std::arch::x86_64::*;
     let even = _mm512_set_epi32(30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0);
     let odd = _mm512_set_epi32(31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1);
@@ -1156,7 +1156,7 @@ unsafe fn hrow_avx512_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usi
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn hrow_avx2_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usize) {
+fn hrow_avx2_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usize) {
     use std::arch::x86_64::*;
     let two = _mm256_set1_epi32(2);
     // SAFETY: `row[16 * k..]` holds at least 16 values for every block read; AVX2 is enabled.
@@ -1193,7 +1193,7 @@ unsafe fn hrow_avx2_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usize
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn vstep_avx512_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
+fn vstep_avx512_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
     use std::arch::x86_64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1229,7 +1229,7 @@ unsafe fn vstep_avx512_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn vstep_avx2_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
+fn vstep_avx2_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
     use std::arch::x86_64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1265,7 +1265,7 @@ unsafe fn vstep_avx2_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
-unsafe fn vstep_avx512_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
+fn vstep_avx512_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
     use std::arch::x86_64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1301,7 +1301,7 @@ unsafe fn vstep_avx512_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn vstep_avx2_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
+fn vstep_avx2_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
     use std::arch::x86_64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1337,7 +1337,7 @@ unsafe fn vstep_avx2_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn vstep_neon_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
+fn vstep_neon_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
     use std::arch::aarch64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1370,7 +1370,7 @@ unsafe fn vstep_neon_i32(s: usize, x: &mut [i32], a: &[i32], b: &[i32]) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn vstep_neon_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
+fn vstep_neon_i16(s: usize, x: &mut [i16], a: &[i16], b: &[i16]) {
     use std::arch::aarch64::*;
     let n = x.len().min(a.len()).min(b.len());
     let (x, a, b) = (&mut x[..n], &a[..n], &b[..n]);
@@ -1433,7 +1433,7 @@ fn hrow_i32(row: &[i32], px: usize, lo: &mut Vec<i32>, hi: &mut Vec<i32>) -> boo
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn hrow_neon_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usize) {
+fn hrow_neon_i32(row: &[i32], lo: &mut [i32], hi: &mut [i32], tail: usize) {
     use std::arch::aarch64::*;
     let two = vdupq_n_s32(2);
     let load = |k: usize| {
@@ -1500,7 +1500,7 @@ fn hrow_i16(row: &[i16], px: usize, lo: &mut Vec<i16>, hi: &mut Vec<i16>) -> boo
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn hrow_neon_i16(row: &[i16], lo: &mut [i16], hi: &mut [i16], tail: usize) {
+fn hrow_neon_i16(row: &[i16], lo: &mut [i16], hi: &mut [i16], tail: usize) {
     use std::arch::aarch64::*;
     let two = vdupq_n_s16(2);
     let load = |k: usize| {
@@ -1623,7 +1623,7 @@ unsafe fn halves_avx512_i16(p: &[i16]) -> (std::arch::x86_64::__m512i, std::arch
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
-unsafe fn hrow_avx512_i16(row: &[i16], lo: &mut [i16], hi: &mut [i16], tail: usize) {
+fn hrow_avx512_i16(row: &[i16], lo: &mut [i16], hi: &mut [i16], tail: usize) {
     use std::arch::x86_64::*;
     let two = _mm512_set1_epi16(2);
     // SAFETY: `row[64 * k..]` holds at least 64 values for every block read; AVX-512BW is enabled.
@@ -1675,7 +1675,7 @@ unsafe fn halves_avx2_i16(p: &[i16]) -> (std::arch::x86_64::__m256i, std::arch::
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn hrow_avx2_i16(row: &[i16], lo: &mut [i16], hi: &mut [i16], tail: usize) {
+fn hrow_avx2_i16(row: &[i16], lo: &mut [i16], hi: &mut [i16], tail: usize) {
     use std::arch::x86_64::*;
     let two = _mm256_set1_epi16(2);
     // SAFETY: `row[32 * k..]` holds at least 32 values for every block read; AVX2 is enabled.

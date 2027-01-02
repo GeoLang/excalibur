@@ -1471,7 +1471,7 @@ pub(crate) fn simd<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "x86_64")]
     if crate::decode::simd::cap() >= 1 && is_x86_feature_detected!("avx2") {
         #[target_feature(enable = "avx2")]
-        unsafe fn avx2<R>(f: impl FnOnce() -> R) -> R {
+        fn avx2<R>(f: impl FnOnce() -> R) -> R {
             f()
         }
         // SAFETY: the features the function enables were detected just above.
@@ -1893,10 +1893,11 @@ fn int_row(p: &[Plane], c: usize, mct: bool, y: usize, o: &mut [i32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn narrow_avx512(src: &[i32], dst: &mut [i16], shift: i32) {
+fn narrow_avx512(src: &[i32], dst: &mut [i16], shift: i32) {
     use std::arch::x86_64::*;
     let sv = _mm512_set1_epi32(shift);
     let (chunks, tail) = src.as_chunks::<16>();
+    assert!(dst.len() >= 16 * chunks.len());
     let mut at = 0;
     for c in chunks {
         // SAFETY: `c` holds 16 i32s and `dst[at..at + 16]` is in bounds.
@@ -1916,10 +1917,11 @@ unsafe fn narrow_avx512(src: &[i32], dst: &mut [i16], shift: i32) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn narrow_avx2(src: &[i32], dst: &mut [i16], shift: i32) {
+fn narrow_avx2(src: &[i32], dst: &mut [i16], shift: i32) {
     use std::arch::x86_64::*;
     let sv = _mm256_set1_epi32(shift);
     let (chunks, tail) = src.as_chunks::<16>();
+    assert!(dst.len() >= 16 * chunks.len());
     let mut at = 0;
     for c in chunks {
         // SAFETY: `c` holds 16 i32s and `dst[at..at + 16]` is in bounds.
@@ -1944,10 +1946,11 @@ unsafe fn narrow_avx2(src: &[i32], dst: &mut [i16], shift: i32) {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn narrow_neon(src: &[i32], dst: &mut [i16], shift: i32) {
+fn narrow_neon(src: &[i32], dst: &mut [i16], shift: i32) {
     use std::arch::aarch64::*;
     let sv = vdupq_n_s32(shift);
     let (chunks, tail) = src.as_chunks::<8>();
+    assert!(dst.len() >= 8 * chunks.len());
     let mut at = 0;
     for c in chunks {
         // SAFETY: `c` holds 8 i32s and `dst[at..at + 8]` is in bounds.

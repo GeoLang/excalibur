@@ -231,7 +231,7 @@ mod pack {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn scan_f32(v: &[f32]) -> f32 {
+    pub(super) fn scan_f32(v: &[f32]) -> f32 {
         let (mut p0, mut p1, mut p2, mut p3) = (
             vdupq_n_f32(0.0),
             vdupq_n_f32(0.0),
@@ -258,7 +258,7 @@ mod pack {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn scan_i16(v: &[i16]) -> u16 {
+    pub(super) fn scan_i16(v: &[i16]) -> u16 {
         let (mut p0, mut p1) = (vdupq_n_u16(0), vdupq_n_u16(0));
         let (chunks, tail) = v.as_chunks::<16>();
         for c in chunks {
@@ -277,7 +277,7 @@ mod pack {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn scan_i32(v: &[i32]) -> (f64, bool) {
+    pub(super) fn scan_i32(v: &[i32]) -> (f64, bool) {
         let (mut m0, mut m1) = (vdupq_n_u32(0), vdupq_n_u32(0));
         let (mut f0, mut f1) = (vdupq_n_u32(0), vdupq_n_u32(0));
         let (chunks, tail) = v.as_chunks::<8>();
@@ -306,7 +306,7 @@ mod pack {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn short_i32(v: &[i32], out: &mut [i16]) {
+    pub(super) fn short_i32(v: &[i32], out: &mut [i16]) {
         for (c, o) in v.as_chunks::<8>().0.iter().zip(out.as_chunks_mut::<8>().0) {
             let p = c.as_ptr();
             // SAFETY: `c` holds 8 i32s and `o` holds 8 i16s.
@@ -324,7 +324,7 @@ mod narrow {
     use crate::encode::unit::*;
 
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1,ssse3"))]
-    pub(super) unsafe fn quant(v: &[f32], factor: f64, out: &mut [i16]) -> (usize, f32) {
+    pub(super) fn quant(v: &[f32], factor: f64, out: &mut [i16]) -> (usize, f32) {
         let (scale, big) = (f64x2_splat(factor), f64x2_splat(2147483648.0));
         let (zero, ones, word) = (u32x4_splat(0), u32x4_splat(!0), u32x4_splat(0xFFFF));
         let (mut peak, mut k) = (zero, 0);
@@ -421,7 +421,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scan_f32(v: &[f32]) -> f32 {
+    pub(super) fn scan_f32(v: &[f32]) -> f32 {
         let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
         let (mut p0, mut p1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
         let (chunks, tail) = v.as_chunks::<16>();
@@ -448,7 +448,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scan_i16(v: &[i16]) -> u16 {
+    pub(super) fn scan_i16(v: &[i16]) -> u16 {
         let mut p0 = _mm256_setzero_si256();
         let (chunks, tail) = v.as_chunks::<16>();
         for c in chunks {
@@ -469,7 +469,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scan_i32(v: &[i32]) -> (f64, bool) {
+    pub(super) fn scan_i32(v: &[i32]) -> (f64, bool) {
         let mut m0 = _mm256_setzero_si256();
         let mut f0 = _mm256_setzero_si256();
         let (chunks, tail) = v.as_chunks::<8>();
@@ -499,7 +499,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn short_i32(v: &[i32], out: &mut [i16]) {
+    pub(super) fn short_i32(v: &[i32], out: &mut [i16]) {
         for (c, o) in v
             .as_chunks::<16>()
             .0
@@ -524,7 +524,7 @@ mod avx512 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx512bw,avx512vl")]
-    pub(super) unsafe fn quant(v: &[f32], factor: f64, out: &mut [i16]) -> (usize, f32) {
+    pub(super) fn quant(v: &[f32], factor: f64, out: &mut [i16]) -> (usize, f32) {
         let scale = _mm512_set1_pd(factor);
         let big = _mm512_set1_pd(4294967296.0);
         let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));

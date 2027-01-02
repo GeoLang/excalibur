@@ -77,7 +77,7 @@ pub(crate) fn wide<R>(f: impl FnOnce() -> R) -> R {
         #[cfg(target_arch = "x86_64")]
         Isa::Avx512 => {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,fma")]
-            unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
+            fn run<R>(f: impl FnOnce() -> R) -> R {
                 f()
             }
             // SAFETY: `isa` names a unit only where the processor has it.
@@ -86,7 +86,7 @@ pub(crate) fn wide<R>(f: impl FnOnce() -> R) -> R {
         #[cfg(target_arch = "x86_64")]
         Isa::Avx2 => {
             #[target_feature(enable = "avx2,fma")]
-            unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
+            fn run<R>(f: impl FnOnce() -> R) -> R {
                 f()
             }
             // SAFETY: `isa` names a unit only where the processor has it.
@@ -101,7 +101,7 @@ pub(crate) fn bits<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(target_arch = "x86_64")]
     if has_bits() {
         #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-        unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
+        fn run<R>(f: impl FnOnce() -> R) -> R {
             f()
         }
         // SAFETY: the CPU has these instructions; `has_bits` asked it.

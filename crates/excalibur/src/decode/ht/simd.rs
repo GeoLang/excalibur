@@ -69,7 +69,7 @@ pub(crate) fn tuned<R>(f: impl FnOnce() -> R) -> R {
             && is_x86_feature_detected!("avx512vl")
         {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,bmi1,bmi2,lzcnt")]
-            unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
+            fn run<R>(f: impl FnOnce() -> R) -> R {
                 f()
             }
             // SAFETY: the features the function enables were detected just above.
@@ -77,7 +77,7 @@ pub(crate) fn tuned<R>(f: impl FnOnce() -> R) -> R {
         }
         if is_x86_feature_detected!("avx2") {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-            unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
+            fn run<R>(f: impl FnOnce() -> R) -> R {
                 f()
             }
             // SAFETY: the features the function enables were detected just above.

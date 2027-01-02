@@ -66,9 +66,10 @@ fn bytecount(x: u64) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw")]
-unsafe fn quant_i16_avx512(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
+fn quant_i16_avx512(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
     use std::arch::x86_64::*;
     let (chunks, tail) = values.as_chunks::<32>();
+    assert!(out.len() >= 32 * chunks.len());
     let mut top = _mm512_setzero_si512();
     let mut at = 0;
     for c in chunks {
@@ -104,9 +105,10 @@ unsafe fn quant_i16_avx512(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn quant_i16_avx2(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
+fn quant_i16_avx2(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
     use std::arch::x86_64::*;
     let (chunks, tail) = values.as_chunks::<16>();
+    assert!(out.len() >= 16 * chunks.len());
     let mut top = _mm256_setzero_si256();
     let mut at = 0;
     for c in chunks {
@@ -142,9 +144,10 @@ unsafe fn quant_i16_avx2(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn quant_i16_neon(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
+fn quant_i16_neon(values: &[i16], out: &mut [u32], shr4: bool) -> u32 {
     use std::arch::aarch64::*;
     let (chunks, tail) = values.as_chunks::<8>();
+    assert!(out.len() >= 8 * chunks.len());
     let mut top = vdupq_n_u32(0);
     let mut at = 0;
     for c in chunks {
@@ -278,11 +281,12 @@ mod neon {
     use std::arch::aarch64::*;
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn scaled(values: &[f32], inv: f32, out: &mut [u32]) {
+    pub(super) fn scaled(values: &[f32], inv: f32, out: &mut [u32]) {
         let k = vdupq_n_f32(inv);
         let n = values.len() / 4 * 4;
+        assert!(out.len() >= n);
         for i in (0..n).step_by(4) {
-            // SAFETY: i + 4 <= n <= values.len() and out.len() >= values.len().
+            // SAFETY: i + 4 <= n, and `values` and `out` have at least n.
             unsafe {
                 let a = vmulq_f32(vabsq_f32(vld1q_f32(values.as_ptr().add(i))), k);
                 vst1q_u32(out.as_mut_ptr().add(i), vcvtq_u32_f32(a));
@@ -299,13 +303,14 @@ mod avx2 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scaled(values: &[f32], inv: f32, out: &mut [u32]) {
+    pub(super) fn scaled(values: &[f32], inv: f32, out: &mut [u32]) {
         let k = _mm256_set1_ps(inv);
         let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFFu32 as i32));
         let cap = _mm256_set1_ps(2147483648.0);
         let n = values.len() / 8 * 8;
+        assert!(out.len() >= n);
         for i in (0..n).step_by(8) {
-            // SAFETY: i + 8 <= n <= values.len() and out.len() >= values.len().
+            // SAFETY: i + 8 <= n, and `values` and `out` have at least n.
             unsafe {
                 let v = _mm256_loadu_ps(values.as_ptr().add(i));
                 let a = _mm256_mul_ps(_mm256_and_ps(v, abs), k);
@@ -332,6 +337,7 @@ mod avx512 {
     pub(super) fn scaled(values: &[f32], inv: f32, out: &mut [u32]) {
         let k = _mm512_set1_ps(inv);
         let n = values.len() / 16 * 16;
+        assert!(out.len() >= n);
         for i in (0..n).step_by(16) {
             let a = _mm512_mul_ps(
                 // SAFETY: i + 16 <= n <= values.len().
@@ -339,7 +345,7 @@ mod avx512 {
                 k,
             );
             let m = _mm512_maskz_cvttps_epu32(_mm512_cmp_ps_mask::<_CMP_ORD_Q>(a, a), a);
-            // SAFETY: out is as long as values and i + 16 <= n.
+            // SAFETY: i + 16 <= n <= out.len().
             unsafe { _mm512_storeu_si512(out.as_mut_ptr().add(i).cast(), m) };
         }
         for (o, &v) in out[n..].iter_mut().zip(&values[n..]) {
@@ -410,7 +416,7 @@ pub(super) fn planes8(row: &[u32; 64], j: usize) -> [u64; 8] {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn planes8_avx2(row: &[u32; 64], j: usize) -> [u64; 8] {
+pub(super) fn planes8_avx2(row: &[u32; 64], j: usize) -> [u64; 8] {
     use std::arch::x86_64::*;
     let p = row.as_ptr().cast::<__m256i>();
     let mask = _mm256_set1_epi32(0xFF);
@@ -453,7 +459,7 @@ pub(super) unsafe fn planes8_avx2(row: &[u32; 64], j: usize) -> [u64; 8] {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx2")]
-unsafe fn planes8_avx512(row: &[u32; 64], group: usize) -> [u64; 8] {
+fn planes8_avx512(row: &[u32; 64], group: usize) -> [u64; 8] {
     use std::arch::x86_64::*;
     let p = row.as_ptr();
     let c = _mm512_set1_epi32(8 * group as i32);

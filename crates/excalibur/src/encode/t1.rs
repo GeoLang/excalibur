@@ -2029,7 +2029,7 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn ints(values: &[i32], mag: &mut [u32], neg: &mut [u8]) -> u32 {
+    pub(super) fn ints(values: &[i32], mag: &mut [u32], neg: &mut [u8]) -> u32 {
         let n = values.len() / 8 * 8;
         assert!(mag.len() >= values.len() && neg.len() >= values.len());
         let mut or = vdupq_n_u32(0);
@@ -2064,7 +2064,7 @@ mod neon {
     }
 
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn shorts(values: &[i16], mag: &mut [u32], neg: &mut [u8]) -> u32 {
+    pub(super) fn shorts(values: &[i16], mag: &mut [u32], neg: &mut [u8]) -> u32 {
         let n = values.len() / 8 * 8;
         assert!(mag.len() >= values.len() && neg.len() >= values.len());
         let mut or = vdupq_n_u16(0);
@@ -2348,14 +2348,7 @@ mod narrow {
     };
 
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1,ssse3"))]
-    pub(super) unsafe fn group(
-        out: &mut [u8],
-        z: &[u8],
-        g: &[u8],
-        lone: u64,
-        s: u64,
-        at: u64,
-    ) -> usize {
+    pub(super) fn group(out: &mut [u8], z: &[u8], g: &[u8], lone: u64, s: u64, at: u64) -> usize {
         let even = |m: u64| [spread(m as u32), spread((m >> 32) as u32)];
         let (a, b) = (even(lone), even(s & lone));
         let keep = [a[0] | b[0] << 1, a[1] | b[1] << 1];
@@ -2511,7 +2504,7 @@ mod narrow {
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1,ssse3"))]
-    pub(super) unsafe fn contexts(
+    pub(super) fn contexts(
         b: &mut Bytes,
         o: usize,
         n: usize,
@@ -2558,7 +2551,7 @@ mod narrow {
     }
 
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse4.1,ssse3"))]
-    pub(super) unsafe fn floats(
+    pub(super) fn floats(
         values: &[f32],
         inv: f64,
         mag: &mut [u32],
@@ -2629,7 +2622,7 @@ mod avx2 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn ints(values: &[i32], mag: &mut [u32], neg: &mut [u8]) -> u32 {
+    pub(super) fn ints(values: &[i32], mag: &mut [u32], neg: &mut [u8]) -> u32 {
         let n = values.len() / 8 * 8;
         assert!(mag.len() >= values.len() && neg.len() >= values.len());
         let mut or = _mm256_setzero_si256();
@@ -2663,7 +2656,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn shorts(values: &[i16], mag: &mut [u32], neg: &mut [u8]) -> u32 {
+    pub(super) fn shorts(values: &[i16], mag: &mut [u32], neg: &mut [u8]) -> u32 {
         let n = values.len() / 8 * 8;
         assert!(mag.len() >= values.len() && neg.len() >= values.len());
         let mut or = _mm_setzero_si128();
@@ -2839,7 +2832,7 @@ mod avx512 {
     use std::arch::x86_64::*;
 
     #[target_feature(enable = "avx512bw,avx512vl")]
-    pub(super) unsafe fn shorts(values: &[i16], mag: &mut [u32], neg: &mut [u8]) -> u32 {
+    pub(super) fn shorts(values: &[i16], mag: &mut [u32], neg: &mut [u8]) -> u32 {
         let zero = _mm512_setzero_si512();
         let ones = _mm256_set1_epi8(1);
         let mut max = zero;
